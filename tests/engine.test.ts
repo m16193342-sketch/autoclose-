@@ -1417,6 +1417,299 @@ test('25. QuantProof Persistence Lifecycle: Preserved from Setup -> TradeRecord 
   }
 });
 
+test('26. Live Delta Sync Recovery: Clears stale Auto Close Blocked note on recovery, survives transient blip within 15s, and matches positions without product_symbol', async () => {
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-sync-recovery-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      apiKey: 'test-key',
+      apiSecret: 'test-secret',
+      isConnected: true,
+      isReadMode: false,
+      autoTradeEnabled: true,
+      autoCloseOnExchangeEnabled: true,
+      autoCloseProfitPnlPercent: 50,
+      autoCloseLossPnlPercent: 30,
+      autoCloseLotMode: 'ALL',
+    });
 
+    const trade: any = {
+      tradeId: 'TRD_TSMBUSD_LIVE_1',
+      setupId: 'SETUP_TSMBUSD_1',
+      orderId: 'DELTA_POS_9988',
+      productId: 9988,
+      contractValue: 1,
+      exchange: 'Delta',
+      coin: 'TSMBUSD',
+      instrumentType: 'Future',
+      side: 'BUY',
+      entryPrice: 1.0,
+      actualFillPrice: 1.0,
+      currentPrice: 1.04,
+      tp: 1.25,
+      sl: 0.90,
+      quantity: 1,
+      capitalUsed: 0.2,
+      margin: 0.2,
+      leverage: 10,
+      fees: 0,
+      funding: 0,
+      realizedPnl: 0,
+      unrealizedPnl: 0.04,
+      pnlPercent: 20,
+      createdAt: new Date().toISOString(),
+      status: 'OPEN',
+      executionType: 'EXCHANGE_LIVE',
+      isExchange: true,
+    };
+    db.saveTrade(trade);
+
+    const worker = new SmartBotWorker(db);
+    let currentMark = 1.04;
+    let currentUpl = 0.04; // 20% ROE (below 50% target)
+    let failPositions = false;
+    let posSize = 1;
+    const closeOrders: any[] = [];
+
+    (worker as any).products = [
+      { id: 9988, symbol: 'TSMBUSD', contract_value: '1', tick_size: '0.001' },
+    ];
+    (worker as any).client = {
+      hasCredentials: () => true,
+      getProducts: async () => ({
+        products: [{ id: 9988, symbol: 'TSMBUSD', contract_value: '1', tick_size: '0.001' }],
+      }),
+      getPositions: async () => {
+        if (failPositions) {
+          return { isError: true, httpStatus: 429, message: 'Rate limit notice' };
+        }
+        // Intentionally omit product_symbol to test product_id fallback resolution!
+        return {
+          positions:
+            posSize !== 0
+              ? [
+                  {
+                    product_id: 9988,
+                    size: String(posSize),
+                    entry_price: '1.0',
+                    mark_price: String(currentMark),
+                    margin: '0.2',
+                    unrealized_pnl: String(currentUpl),
+                  },
+                ]
+              : [],
+        };
+      },
+      cancelAllOrdersForProduct: async () => ({ success: true }),
+      placeOrder: async (payload: any) => {
+        closeOrders.push(payload);
+        posSize = 0;
+        return { order: { id: 777001, average_fill_price: String(currentMark), paid_commission: '0.01' } };
+      },
+      getFills: async () => ({ fills: [] }),
+    };
+
+    // 1. Simulate prior stale warning from earlier stall (>15s old)
+    (worker as any).connectionState = 'CONNECTED';
+    (worker as any).lastAuthError = '';
+    (worker as any).lastPositionSyncSuccess = true;
+    (worker as any).lastPositionSyncTime = Date.now() - 20000;
+    (worker as any).liveOpenPositions.set('TSMBUSD', {
+      product_id: 9988,
+      product_symbol: 'TSMBUSD',
+      size: '1',
+      entry_price: '1.0',
+      mark_price: '1.04',
+      margin: '0.2',
+      unrealized_pnl: '0.04',
+    });
+
+    await (worker as any).monitorActiveTrades();
+    const afterStale = db.getTrades().find((t) => t.tradeId === 'TRD_TSMBUSD_LIVE_1');
+    assert.match(String(afterStale?.autoCloseNote || ''), /Auto Close Blocked/i);
+
+    // 2. Live sync recovers via evaluateAutoCloseNow() (even with product_symbol omitted in API response!)
+    await worker.evaluateAutoCloseNow();
+    const afterRecover = db.getTrades().find((t) => t.tradeId === 'TRD_TSMBUSD_LIVE_1');
+    assert.equal(afterRecover?.autoCloseNote, undefined, 'Stale Auto Close Blocked warning MUST clear once fresh sync recovers');
+    assert.equal(afterRecover?.status, 'OPEN');
+
+    // 3. Single transient 429 blip 1s after a good sync must NOT flip sync invalid inside 15s grace window
+    failPositions = true;
+    await worker.syncPositionsFast();
+    assert.equal((worker as any).lastPositionSyncSuccess, true, 'Single transient poll failure inside 15s must not break fresh sync');
+
+    // 4. Live sync succeeds when PnL crosses +57.83% (>= +50% target) -> MUST Auto Close automatically
+    failPositions = false;
+    currentMark = 1.11566;
+    currentUpl = 0.11566; // +57.83% ROE
+    await worker.evaluateAutoCloseNow();
+
+    const afterAutoClose = db.getTrades().find((t) => t.tradeId === 'TRD_TSMBUSD_LIVE_1');
+    assert.equal(closeOrders.length, 1, 'Recovered live position exceeding +50% profit MUST Auto Close cleanly');
+    assert.equal(closeOrders[0].product_id, 9988);
+    assert.equal(closeOrders[0].reduce_only, true);
+    assert.equal(afterAutoClose?.status, 'CLOSED');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('27. Full Delta Futures Universe Discovery: Scans all 260+ coins beyond 110 cap, rotates round-robin without starvation, and discovers newly listed coins', async () => {
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-full-universe-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      scanningTimeframe: '1h',
+      botScanningTimeframes: ['1h'],
+      exchangeScanningTimeframes: ['1h'],
+      pcdEnabled: false,
+    });
+
+    // Generate 260 active Delta Futures coins (far exceeding old 110 cap)
+    const products: any[] = [];
+    const tickers = new Map<string, any>();
+    for (let i = 1; i <= 260; i++) {
+      const sym = i === 1 ? 'BTCUSD' : i === 2 ? 'ETHUSD' : `ALT${String(i).padStart(3, '0')}USD`;
+      products.push({
+        id: 1000 + i,
+        symbol: sym,
+        description: `${sym} Perpetual`,
+        contract_type: 'perpetual_futures',
+        trading_status: 'operational',
+        tick_size: '0.01',
+        contract_value: '1',
+      });
+      tickers.set(sym, {
+        symbol: sym,
+        product_id: 1000 + i,
+        contract_type: 'perpetual_futures',
+        close: 100 + i * 0.1,
+        mark_price: String(100 + i * 0.1),
+        open: 99 + i * 0.1,
+        high: 102 + i * 0.1,
+        low: 98 + i * 0.1,
+        volume: 10000 - i * 10,
+        turnover: 1_000_000 - i * 2500, // Coins #200-#260 have >$350k down to $350k, strictly below top-110
+        price_change_percent_24h: i === 255 ? 6.5 : 0.8,
+        bid: 99.95 + i * 0.1,
+        ask: 100.05 + i * 0.1,
+        open_interest: '50000',
+      });
+    }
+
+    const baseNowSec = Math.floor(Date.now() / 1000);
+    const makeCandles = (len = 80, stepMs = 3600000) =>
+      Array.from({ length: len }, (_, k) => {
+        const px = 100 * Math.pow(1.003, k);
+        return {
+          time: (baseNowSec - (len - k) * (stepMs / 1000)) * 1000,
+          open: px * 0.997,
+          high: px * 1.004,
+          low: px * 0.995,
+          close: px,
+          volume: 1500 + k * 20,
+        };
+      });
+
+    const scannedSymbols = new Set<string>();
+    let includeNewListing = false;
+
+    const worker = new SmartBotWorker(db);
+    (worker as any).products = [...products];
+    (worker as any).lastProductsRefreshTime = Date.now();
+    (worker as any).liveTickers = tickers;
+    (worker as any).client = {
+      hasCredentials: () => false,
+      getProducts: async () => ({
+        products: includeNewListing
+          ? [
+              ...products,
+              {
+                id: 9999,
+                symbol: 'NEWCOIN2027USD',
+                description: 'Newly Listed Perpetual',
+                contract_type: 'perpetual_futures',
+                trading_status: 'operational',
+                tick_size: '0.01',
+                contract_value: '1',
+              },
+            ]
+          : products,
+      }),
+      getCandles: async (symbol: string, resolution: string) => {
+        if (resolution === '60') {
+          scannedSymbols.add(symbol);
+        }
+        return {
+          candles: makeCandles(80, resolution === '240' ? 14400000 : 3600000),
+        };
+      },
+      getOrderbook: async () => ({ buy: [], sell: [] }),
+    };
+
+    // Run 4 round-robin scan cycles -> must rotate through ALL 260 coins without stopping at 45 or 110
+    for (let cycle = 0; cycle < 4; cycle++) {
+      await worker.scanAndCreateSetups();
+    }
+
+    assert.ok(
+      scannedSymbols.size >= 250,
+      `Expected nearly all 260 Delta Futures coins to be scanned across cycles, got ${scannedSymbols.size}`
+    );
+    assert.ok(
+      scannedSymbols.has('ALT255USD'),
+      'Coin #255 (well past old 110 cap) MUST be scanned'
+    );
+    assert.ok(
+      scannedSymbols.has('ALT260USD'),
+      'Coin #260 (tail of universe) MUST be scanned'
+    );
+
+    // Simulate a brand-new coin getting listed on Delta Exchange after bot startup
+    includeNewListing = true;
+    tickers.set('NEWCOIN2027USD', {
+      symbol: 'NEWCOIN2027USD',
+      product_id: 9999,
+      contract_type: 'perpetual_futures',
+      close: 50,
+      mark_price: '50',
+      open: 47,
+      high: 51,
+      low: 46.5,
+      volume: 40000,
+      turnover: 2000000,
+      price_change_percent_24h: 6.38,
+      bid: 49.98,
+      ask: 50.02,
+      open_interest: '120000',
+    });
+    // Expire product cache (>10 minutes) so periodic product discovery runs automatically
+    (worker as any).lastProductsRefreshTime = Date.now() - 11 * 60 * 1000;
+    await worker.scanAndCreateSetups();
+
+    assert.ok(
+      worker.getProducts().some((p) => p.symbol === 'NEWCOIN2027USD'),
+      'Periodic product refresh MUST discover newly listed future coin NEWCOIN2027USD'
+    );
+    assert.ok(
+      scannedSymbols.has('NEWCOIN2027USD'),
+      'Newly listed coin NEWCOIN2027USD MUST be scanned immediately once discovered'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 

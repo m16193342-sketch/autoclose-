@@ -659,6 +659,23 @@ export class BotDatabase {
     return record;
   }
 
+  public resolveErrorsForCoin(coin: string, subModule?: string): void {
+    let changed = false;
+    for (const err of this.data.errors) {
+      if (
+        err.finalStatus === 'OPEN' &&
+        err.coin === coin &&
+        (!subModule || err.subModule === subModule)
+      ) {
+        err.finalStatus = 'RESOLVED';
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persist();
+    }
+  }
+
   public clearErrors(): void {
     this.data.errors = [];
     this.persist();

@@ -35,8 +35,13 @@ export class SmartBotWorker {
   private isRunning = false;
   private isProcessingCycle = false;
   private loopIntervalTimer: NodeJS.Timeout | null = null;
+  private fastPositionSyncTimer: NodeJS.Timeout | null = null;
+  private inFlightPositionSync: Promise<void> | null = null;
+  private inFlightMonitorTrades: Promise<void> | null = null;
   private liveTickers: Map<string, DeltaTicker> = new Map();
   private products: DeltaProduct[] = [];
+  private lastProductsRefreshTime = 0;
+  private readonly PRODUCTS_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
   private lastPingMs = 0;
   private lastDataTime = 0;
   private lastSetupScanTime = 0;
@@ -46,6 +51,7 @@ export class SmartBotWorker {
   private lastPositionCheckTime = 0;
   private lastPositionSyncTime = 0;
   private lastPositionSyncSuccess = false;
+  private consecutivePositionSyncFailures = 0;
   private lastIpCheckTime = 0;
   private cachedAvailableBalance = 0;
   private cachedExchangeMarginUsed = 0;
@@ -56,9 +62,10 @@ export class SmartBotWorker {
   private lastAuthError = '';
   private autoCloseWarningLoggedAt: Map<string, number> = new Map();
 
-  // Fresh cached candles with 60-second TTL (prevents API hammering within a single scan cycle, but guarantees fresh exchange data every minute)
+  // Closed-candle cache with timeframe-aware TTL & round-robin cursor so ALL 252+ Delta coins scan without starvation
   private candleCache: Map<string, { candles: any[]; fetchedAt: number }> = new Map();
   private readonly CANDLE_CACHE_TTL_MS = 60 * 1000;
+  private scanRotationCursor: Map<string, number> = new Map();
   private orderbookCache: Map<string, { snapshot: OrderbookDepthSnapshot; fetchedAt: number }> = new Map();
   private oiBaselineSnapshots: Map<string, { oi: number; ts: number }> = new Map();
   private isScanningSetups = false;
@@ -154,8 +161,10 @@ export class SmartBotWorker {
     const envChanged = prev.environment !== updated.environment;
     if (envChanged) {
       this.products = [];
+      this.lastProductsRefreshTime = 0;
       this.liveTickers.clear();
       this.candleCache.clear();
+      this.scanRotationCursor.clear();
       this.lastPositionSyncSuccess = false;
       this.lastPositionSyncTime = 0;
     }
@@ -213,6 +222,7 @@ export class SmartBotWorker {
       console.error('[SmartBotWorker] Startup setup reconciliation error:', e);
     }
     this.scheduleNextCycle(100);
+    this.scheduleFastPositionSync(1200);
   }
 
   /**
@@ -572,6 +582,36 @@ export class SmartBotWorker {
     }, delayMs);
   }
 
+  /**
+   * Independent high-frequency live position sync + Auto Close / TP / SL loop (every 2.5s).
+   * Prevents heavy full-exchange candle scans from ever starving live Delta position sync beyond 15s.
+   */
+  private scheduleFastPositionSync(delayMs = 2500): void {
+    if (!this.isRunning) return;
+    if (this.fastPositionSyncTimer) {
+      clearTimeout(this.fastPositionSyncTimer);
+      this.fastPositionSyncTimer = null;
+    }
+    this.fastPositionSyncTimer = setTimeout(async () => {
+      try {
+        if (this.botStatus !== 'HALTED') {
+          if (this.client.hasCredentials()) {
+            this.lastPositionCheckTime = Date.now();
+            await this.syncPositionsFast().catch(() => {});
+          }
+          this.reconcileCompletedSetups();
+          await this.monitorActiveTrades().catch(() => {});
+        }
+      } catch (e) {
+        console.warn('[SmartBotWorker] Fast position sync tick notice:', e);
+      } finally {
+        if (this.isRunning) {
+          this.scheduleFastPositionSync(2500);
+        }
+      }
+    }, delayMs);
+  }
+
   public pause(): void {
     this.botStatus = 'PAUSED';
   }
@@ -586,6 +626,10 @@ export class SmartBotWorker {
     if (this.loopIntervalTimer) {
       clearTimeout(this.loopIntervalTimer);
       this.loopIntervalTimer = null;
+    }
+    if (this.fastPositionSyncTimer) {
+      clearTimeout(this.fastPositionSyncTimer);
+      this.fastPositionSyncTimer = null;
     }
   }
 
@@ -667,6 +711,41 @@ export class SmartBotWorker {
     }
   }
 
+  public async refreshProductsIfNeeded(force = false): Promise<DeltaProduct[]> {
+    const isStale =
+      this.products.length === 0 ||
+      Date.now() - this.lastProductsRefreshTime > this.PRODUCTS_REFRESH_INTERVAL_MS;
+    if (force || isStale) {
+      try {
+        const prodRes = await this.client.getProducts();
+        if ('products' in prodRes && Array.isArray(prodRes.products) && prodRes.products.length > 0) {
+          this.products = prodRes.products;
+          this.lastProductsRefreshTime = Date.now();
+        }
+      } catch (err) {
+        console.warn('[SmartBotWorker] refreshProductsIfNeeded warning:', err);
+      }
+    }
+    return this.products;
+  }
+
+  private getCandleCacheTtlMs(resolution: string): number {
+    switch (resolution) {
+      case '15':
+        return 120 * 1000; // 2 min for 15m closed candles
+      case '30':
+        return 180 * 1000; // 3 min for 30m closed candles
+      case '60':
+        return 240 * 1000; // 4 min for 1h closed candles
+      case '240':
+        return 480 * 1000; // 8 min for 4h closed candles
+      case '1D':
+        return 900 * 1000; // 15 min for 1D closed candles
+      default:
+        return this.CANDLE_CACHE_TTL_MS * 2;
+    }
+  }
+
   /**
    * Main 24/7 continuous cycle
    */
@@ -676,13 +755,8 @@ export class SmartBotWorker {
     const config = this.db.getConfig();
 
     try {
-      // 1. Fetch Delta public instruments / products if not loaded yet
-      if (this.products.length === 0) {
-        const prodRes = await this.client.getProducts();
-        if ('products' in prodRes) {
-          this.products = prodRes.products;
-        }
-      }
+      // 1. Fetch & periodically refresh ALL Delta public instruments / products (discovers newly listed coins every 10 min)
+      await this.refreshProductsIfNeeded(false);
 
       // 2. Fetch real Delta public tickers
       const tickRes = await this.client.getTickers();
@@ -1182,11 +1256,61 @@ export class SmartBotWorker {
     this.isScanningSetups = true;
 
     try {
-      const config = this.db.getConfig();
-      const futuresProducts = this.products.filter((p) =>
-        SmartBotWorker.isLiveFuturesProduct(p)
-      );
+      // Refresh Delta product list if empty or >10m old so newly listed futures coins are automatically discovered
+      if (
+        this.products.length === 0 ||
+        (this.lastProductsRefreshTime > 0 &&
+          Date.now() - this.lastProductsRefreshTime > this.PRODUCTS_REFRESH_INTERVAL_MS)
+      ) {
+        await this.refreshProductsIfNeeded(true);
+      }
 
+      const config = this.db.getConfig();
+      const futuresProductMap = new Map<string, DeltaProduct>();
+      for (const p of this.products) {
+        if (SmartBotWorker.isLiveFuturesProduct(p)) {
+          futuresProductMap.set(p.symbol, p);
+        }
+      }
+
+      // Build fast symbol + product_id ticker lookup across ALL live Delta tickers
+      const tickerByProductId = new Map<number, DeltaTicker>();
+      for (const tick of this.liveTickers.values()) {
+        if (tick.product_id) {
+          tickerByProductId.set(Number(tick.product_id), tick);
+        }
+        // Also auto-discover any brand-new Futures ticker appearing before the 10-min product refresh
+        if (!futuresProductMap.has(tick.symbol)) {
+          const sym = (tick.symbol || '').toUpperCase();
+          const ct = (tick.contract_type || '').toLowerCase();
+          if (
+            sym &&
+            !sym.startsWith('C-') &&
+            !sym.startsWith('P-') &&
+            !sym.startsWith('MV-') &&
+            ct.includes('future') &&
+            !ct.includes('option') &&
+            !ct.includes('move')
+          ) {
+            const quoteSym = sym.endsWith('USDT') ? 'USDT' : 'USD';
+            const baseSym = sym.replace(/(USDT|USD)$/i, '') || sym;
+            futuresProductMap.set(tick.symbol, {
+              id: Number(tick.product_id || 0),
+              symbol: tick.symbol,
+              description: tick.symbol,
+              contract_type: tick.contract_type || 'perpetual_futures',
+              trading_status: 'operational',
+              tick_size: '0.0001',
+              contract_value: '1',
+              underlying_asset: { symbol: baseSym },
+              quoting_asset: { symbol: quoteSym },
+              settling_asset: { symbol: quoteSym },
+            });
+          }
+        }
+      }
+
+      const futuresProducts = Array.from(futuresProductMap.values());
       const historicalForensics = this.db.getForensics();
       const existingSetups = this.db.getSetups();
 
@@ -1199,44 +1323,48 @@ export class SmartBotWorker {
 
       const allTargetTimeframes = Array.from(new Set([...botTfs, ...exchangeTfs])) as ('15m' | '30m' | '1h' | '4h' | '1d')[];
 
-      // Build broad Futures-only candidate pool:
-      // 1) Top liquid futures by 24h turnover
-      // 2) Active emerging movers (2%-16% 24h move, >$50k turnover) beyond top-60 volume so early 10-30%+ breakouts are scanned
-      const liquidFutures = futuresProducts.filter((p) => {
-        const tick = this.liveTickers.get(p.symbol);
-        if (!tick) return false;
-        const price = tick.close || (tick.mark_price ? parseFloat(String(tick.mark_price)) : 0);
-        const turnover = tick.turnover || (tick.volume ? tick.volume * price : 0);
-        return turnover >= 50000;
-      });
+      const getMatchedTicker = (p: DeltaProduct): DeltaTicker | undefined =>
+        this.liveTickers.get(p.symbol) || (p.id ? tickerByProductId.get(Number(p.id)) : undefined);
 
-      const byVolume = [...liquidFutures].sort((a, b) => {
-        const tickA = this.liveTickers.get(a.symbol);
-        const tickB = this.liveTickers.get(b.symbol);
-        const volA = tickA?.turnover || tickA?.volume || 0;
-        const volB = tickB?.turnover || tickB?.volume || 0;
-        return volB - volA;
-      });
+      // Build COMPLETE Futures universe across ALL active Delta Exchange contracts (zero 110-coin cap!)
+      const activeFuturesWithPrice: Array<{ prod: DeltaProduct; tick: DeltaTicker; turnover: number; absChg: number }> = [];
+      for (const p of futuresProducts) {
+        const tick = getMatchedTicker(p);
+        if (!tick) continue;
+        const mark = tick.mark_price ? parseFloat(String(tick.mark_price)) : 0;
+        const close = typeof tick.close === 'number' ? tick.close : parseFloat(String(tick.close || 0));
+        const spot = tick.spot_price ? parseFloat(String(tick.spot_price)) : 0;
+        const price = mark > 0 ? mark : (close > 0 ? close : spot);
+        if (!price || price <= 0) continue;
 
-      const byEarlyMomentum = [...liquidFutures]
-        .filter((p) => {
-          const absChg = Math.abs(this.liveTickers.get(p.symbol)?.price_change_percent_24h || 0);
-          return absChg >= 2.0 && absChg <= 18.0;
-        })
-        .sort((a, b) => {
-          const chgA = Math.abs(this.liveTickers.get(a.symbol)?.price_change_percent_24h || 0);
-          const chgB = Math.abs(this.liveTickers.get(b.symbol)?.price_change_percent_24h || 0);
-          return chgB - chgA;
-        });
-
-      const candidateMap = new Map<string, DeltaProduct>();
-      for (const p of byVolume.slice(0, 60)) candidateMap.set(p.symbol, p);
-      for (const p of byEarlyMomentum.slice(0, 45)) candidateMap.set(p.symbol, p);
-      for (const p of byVolume.slice(60)) {
-        if (candidateMap.size >= 110) break;
-        candidateMap.set(p.symbol, p);
+        const cv = resolveContractValue(p.symbol, p);
+        const rawTurnover = (tick as any).turnover_usd ?? tick.turnover;
+        const turnover = Number(
+          rawTurnover !== undefined && rawTurnover !== null
+            ? rawTurnover
+            : tick.volume
+            ? Number(tick.volume) * price * cv
+            : 0
+        );
+        const absChg = Math.abs(tick.price_change_percent_24h || 0);
+        activeFuturesWithPrice.push({ prod: p, tick, turnover: Number.isFinite(turnover) ? turnover : 0, absChg });
       }
-      const candidateProducts = Array.from(candidateMap.values());
+
+      // Priority order (high liquidity + emerging movers first, then EVERY remaining Delta Futures pair):
+      const byVolume = [...activeFuturesWithPrice].sort((a, b) => b.turnover - a.turnover);
+      const byEarlyMomentum = activeFuturesWithPrice
+        .filter((x) => x.absChg >= 2.0 && x.absChg <= 18.0 && x.turnover >= 10000)
+        .sort((a, b) => b.absChg - a.absChg);
+
+      const candidateMap = new Map<string, { prod: DeltaProduct; tick: DeltaTicker }>();
+      for (const x of byVolume.slice(0, 60)) candidateMap.set(x.prod.symbol, { prod: x.prod, tick: x.tick });
+      for (const x of byEarlyMomentum.slice(0, 45)) candidateMap.set(x.prod.symbol, { prod: x.prod, tick: x.tick });
+      for (const x of byVolume) {
+        if (!candidateMap.has(x.prod.symbol)) {
+          candidateMap.set(x.prod.symbol, { prod: x.prod, tick: x.tick });
+        }
+      }
+      const candidateEntries = Array.from(candidateMap.values());
 
       // Dynamic Setup Quality Filter & Profitability Threshold (Quality over quantity)
       const dynamicFilter = this.riskManager.getDynamicQualityThresholds(
@@ -1246,7 +1374,6 @@ export class SmartBotWorker {
 
       // Compute real live BTC & ETH context once per scan
       const macroContext = await this.getLiveMacroContext();
-      let freshCandleFetchesThisScan = 0;
 
       // Helper for Higher-Timeframe (MTF) trend check
       const htfSpecMap: Record<string, { resolution: string; lookbackSec: number; intervalMs: number; label: string }> = {
@@ -1255,6 +1382,9 @@ export class SmartBotWorker {
         '1h': { resolution: '240', lookbackSec: 2894400, intervalMs: 240 * 60000, label: '4h' },
         '4h': { resolution: '1D', lookbackSec: 17366400, intervalMs: 86400000, label: '1d' },
       };
+
+      // Polite per-timeframe uncached fetch budget so 252+ coins complete smoothly via round-robin without 429s
+      const perTfUncachedBudget = Math.max(45, Math.min(85, Math.floor(150 / Math.max(1, allTargetTimeframes.length))));
 
       // Iterate through each active timeframe configured for Bot and Exchange setups
       for (const tf of allTargetTimeframes) {
@@ -1294,16 +1424,17 @@ export class SmartBotWorker {
           candleIntervalMs = 86400000;
         }
 
+        const tfCacheTtlMs = this.getCandleCacheTtlMs(resolution);
         const htfSpec = htfSpecMap[tf];
+        const htfCacheTtlMs = htfSpec ? this.getCandleCacheTtlMs(htfSpec.resolution) : tfCacheTtlMs;
 
         // Fetch or reuse BTCUSD candles on this timeframe for live Relative Strength comparison
         let btcCloses: number[] | undefined;
         const btcCacheKey = `BTCUSD_${resolution}`;
         const btcCached = this.candleCache.get(btcCacheKey);
-        if (btcCached && Date.now() - btcCached.fetchedAt < this.CANDLE_CACHE_TTL_MS * 2) {
+        if (btcCached && Date.now() - btcCached.fetchedAt < tfCacheTtlMs) {
           btcCloses = btcCached.candles.map((c) => c.close);
-        } else if (freshCandleFetchesThisScan < 45) {
-          freshCandleFetchesThisScan++;
+        } else {
           try {
             const to = Math.floor(Date.now() / 1000);
             const btcRes = await this.client.getCandles('BTCUSD', resolution, to - lookbackSeconds, to);
@@ -1318,81 +1449,143 @@ export class SmartBotWorker {
             // Optional BTC benchmark
           }
         }
-        let freshOrderbookFetches = 0;
 
-        for (const prod of candidateProducts) {
-          if (activeCoins.has(prod.symbol)) {
-            continue;
-          }
-
+        const eligibleEntries = candidateEntries.filter(({ prod }) => {
+          if (activeCoins.has(prod.symbol)) return false;
           const quarantine = this.isCoinQuarantinedByCountdown(prod.symbol, tf);
-          if (quarantine.isQuarantined) {
-            continue;
-          }
+          return !quarantine.isQuarantined;
+        });
+        if (eligibleEntries.length === 0) continue;
 
-          const ticker = this.liveTickers.get(prod.symbol);
-          if (!ticker) continue;
+        // Partition eligible coins: cached-fresh coins evaluate immediately every cycle; uncached coins rotate round-robin
+        const cachedEvalList: Array<{ prod: DeltaProduct; tick: DeltaTicker; candles: any[]; htfCandles?: any[] }> = [];
+        const uncachedIndexes: number[] = [];
 
+        for (let idx = 0; idx < eligibleEntries.length; idx++) {
+          const { prod, tick } = eligibleEntries[idx];
           const cacheKey = `${prod.symbol}_${resolution}`;
           const cachedEntry = this.candleCache.get(cacheKey);
-          const isFresh = cachedEntry && Date.now() - cachedEntry.fetchedAt < this.CANDLE_CACHE_TTL_MS;
-          let candles = isFresh ? cachedEntry.candles : undefined;
+          const isPrimaryFresh =
+            cachedEntry && cachedEntry.candles.length >= 30 && Date.now() - cachedEntry.fetchedAt < tfCacheTtlMs;
 
-          if (!candles || candles.length === 0) {
-            if (freshCandleFetchesThisScan >= 45) continue;
-            freshCandleFetchesThisScan++;
-            const to = Math.floor(Date.now() / 1000);
-            const from = to - lookbackSeconds;
-            try {
-              const res = await this.client.getCandles(prod.symbol, resolution, from, to);
-              if ('candles' in res && res.candles && res.candles.length >= 30) {
-                const nowMs = Date.now();
-                const closedCandles = res.candles.filter((c) => c.time + candleIntervalMs <= nowMs);
-                candles = closedCandles.length >= 30 ? closedCandles : res.candles;
-                this.candleCache.set(cacheKey, { candles, fetchedAt: Date.now() });
+          if (isPrimaryFresh) {
+            let htfCandles: any[] | undefined;
+            if (htfSpec) {
+              const htfCached = this.candleCache.get(`${prod.symbol}_${htfSpec.resolution}`);
+              if (htfCached && htfCached.candles.length >= 25 && Date.now() - htfCached.fetchedAt < htfCacheTtlMs) {
+                htfCandles = htfCached.candles;
               }
-            } catch {
-              continue;
+            }
+            cachedEvalList.push({ prod, tick, candles: cachedEntry.candles, htfCandles });
+          } else {
+            uncachedIndexes.push(idx);
+          }
+        }
+
+        // Select up to perTfUncachedBudget uncached coins starting at scanRotationCursor[tf]
+        const fetchedEvalList: Array<{ prod: DeltaProduct; tick: DeltaTicker; candles: any[]; htfCandles?: any[] }> = [];
+        if (uncachedIndexes.length > 0) {
+          const totalEligible = eligibleEntries.length;
+          const startCursor = (this.scanRotationCursor.get(tf) || 0) % totalEligible;
+          const selectedToFetch: Array<{ prod: DeltaProduct; tick: DeltaTicker }> = [];
+          let lastVisitedEligibleIdx = startCursor;
+
+          for (let offset = 0; offset < totalEligible && selectedToFetch.length < perTfUncachedBudget; offset++) {
+            const idx = (startCursor + offset) % totalEligible;
+            const entry = eligibleEntries[idx];
+            const cacheKey = `${entry.prod.symbol}_${resolution}`;
+            const cachedEntry = this.candleCache.get(cacheKey);
+            const isPrimaryFresh =
+              cachedEntry && cachedEntry.candles.length >= 30 && Date.now() - cachedEntry.fetchedAt < tfCacheTtlMs;
+            if (!isPrimaryFresh) {
+              selectedToFetch.push(entry);
+              lastVisitedEligibleIdx = idx;
             }
           }
 
+          this.scanRotationCursor.set(tf, (lastVisitedEligibleIdx + 1) % totalEligible);
+
+          const BATCH_SIZE = 5;
+          for (let b = 0; b < selectedToFetch.length; b += BATCH_SIZE) {
+            if (this.client.hasCredentials() && Date.now() - this.lastPositionSyncTime > 5000) {
+              await this.syncPositionsFast().catch(() => {});
+              await this.monitorActiveTrades().catch(() => {});
+            }
+
+            const batch = selectedToFetch.slice(b, b + BATCH_SIZE);
+            const batchResults = await Promise.allSettled(
+              batch.map(async ({ prod, tick }) => {
+                const to = Math.floor(Date.now() / 1000);
+                const from = to - lookbackSeconds;
+                const res = await this.client.getCandles(prod.symbol, resolution, from, to);
+                if (!('candles' in res) || !res.candles || res.candles.length < 30) {
+                  return null;
+                }
+                const nowMs = Date.now();
+                const closedCandles = res.candles.filter((c) => c.time + candleIntervalMs <= nowMs);
+                const candles = closedCandles.length >= 30 ? closedCandles : res.candles;
+                this.candleCache.set(`${prod.symbol}_${resolution}`, { candles, fetchedAt: Date.now() });
+
+                let htfCandles: any[] | undefined;
+                if (htfSpec) {
+                  const htfCacheKey = `${prod.symbol}_${htfSpec.resolution}`;
+                  const htfCached = this.candleCache.get(htfCacheKey);
+                  if (htfCached && htfCached.candles.length >= 25 && Date.now() - htfCached.fetchedAt < htfCacheTtlMs) {
+                    htfCandles = htfCached.candles;
+                  } else {
+                    try {
+                      const htfRes = await this.client.getCandles(
+                        prod.symbol,
+                        htfSpec.resolution,
+                        to - htfSpec.lookbackSec,
+                        to
+                      );
+                      if ('candles' in htfRes && htfRes.candles && htfRes.candles.length >= 25) {
+                        const closedHtf = htfRes.candles.filter((c) => c.time + htfSpec.intervalMs <= nowMs);
+                        htfCandles = closedHtf.length >= 25 ? closedHtf : htfRes.candles;
+                        this.candleCache.set(htfCacheKey, { candles: htfCandles, fetchedAt: Date.now() });
+                      }
+                    } catch {
+                      // non-fatal HTF fetch miss
+                    }
+                  }
+                }
+
+                return { prod, tick, candles, htfCandles };
+              })
+            );
+
+            for (const r of batchResults) {
+              if (r.status === 'fulfilled' && r.value) {
+                fetchedEvalList.push(r.value);
+              }
+            }
+          }
+        }
+
+        const coinsToEvaluate = [...cachedEvalList, ...fetchedEvalList];
+        let freshOrderbookFetches = 0;
+
+        for (const { prod, tick: ticker, candles, htfCandles } of coinsToEvaluate) {
+          if (this.client.hasCredentials() && Date.now() - this.lastPositionSyncTime > 5000) {
+            await this.syncPositionsFast().catch(() => {});
+            await this.monitorActiveTrades().catch(() => {});
+          }
+
+          if (activeCoins.has(prod.symbol)) continue;
           if (!candles || candles.length < 30) continue;
 
-          // Higher-Timeframe (MTF) trend alignment check (uses cache first)
           let higherTimeframeTrend: 'UPTREND' | 'DOWNTREND' | 'SIDEWAYS' | undefined;
           let higherTimeframeLabel: string | undefined;
           if (htfSpec) {
             higherTimeframeLabel = htfSpec.label;
-            const htfCacheKey = `${prod.symbol}_${htfSpec.resolution}`;
-            const htfCached = this.candleCache.get(htfCacheKey);
-            let htfCandles =
-              htfCached && Date.now() - htfCached.fetchedAt < this.CANDLE_CACHE_TTL_MS * 2
-                ? htfCached.candles
-                : undefined;
-            if (!htfCandles && freshCandleFetchesThisScan < 45) {
-              freshCandleFetchesThisScan++;
-              try {
-                const to = Math.floor(Date.now() / 1000);
-                const res = await this.client.getCandles(prod.symbol, htfSpec.resolution, to - htfSpec.lookbackSec, to);
-                if ('candles' in res && res.candles && res.candles.length >= 25) {
-                  const nowMs = Date.now();
-                  const closedHtf = res.candles.filter((c) => c.time + htfSpec.intervalMs <= nowMs);
-                  htfCandles = closedHtf.length >= 25 ? closedHtf : res.candles;
-                  this.candleCache.set(htfCacheKey, { candles: htfCandles, fetchedAt: Date.now() });
-                }
-              } catch {
-                // ignore non-fatal HTF fetch miss
-              }
-            }
             if (htfCandles && htfCandles.length >= 25) {
               const htfInd = computeAllIndicators(htfCandles);
               higherTimeframeTrend = htfInd.structure.trendType;
             }
           }
 
-          // Live coin-matched Web & News intelligence
           const newsIntel = this.newsResearch.getNewsIntelligenceForCoin(prod.symbol);
-
           const cachedOb = this.orderbookCache.get(prod.symbol);
           const obSnapshot =
             cachedOb && Date.now() - cachedOb.fetchedAt < 45000 ? cachedOb.snapshot : null;
@@ -1416,7 +1609,6 @@ export class SmartBotWorker {
 
           const minConfluenceRequired = Math.max(84, dynamicFilter.requiredConfluenceScore);
 
-          // Step A: Quant evaluation with candles, BTC RS & tracked OI
           let newSetup = this.setupEngine.evaluateInstrument(
             prod,
             ticker,
@@ -1432,8 +1624,7 @@ export class SmartBotWorker {
             liveContext
           );
 
-          // Step B: If candidate cleared multi-engine quant screening & live L2 wasn't cached yet, verify live Delta L2 Orderbook depth & OFI!
-          if (newSetup && !obSnapshot && freshOrderbookFetches < 10) {
+          if (newSetup && !obSnapshot && freshOrderbookFetches < 12) {
             freshOrderbookFetches++;
             const liveOb = await this.fetchOrderbookCached(prod.symbol);
             if (liveOb) {
@@ -1931,42 +2122,86 @@ export class SmartBotWorker {
   }
 
   /**
-   * High-speed position refresh: queries live open positions directly from Delta Exchange
+   * High-speed position refresh: queries live open positions directly from Delta Exchange.
+   * Concurrency-safe (deduplicated) with transient blip resilience so brief rate-limits
+   * do not prematurely invalidate fresh sync state inside the 15s freshness window.
    */
   public async syncPositionsFast(): Promise<void> {
     if (!this.client.hasCredentials()) {
       this.lastPositionSyncSuccess = false;
+      this.consecutivePositionSyncFailures = 0;
       return;
     }
-    try {
-      if (this.products.length === 0) {
-        const prodRes = await this.client.getProducts();
-        if ('products' in prodRes && Array.isArray(prodRes.products)) {
-          this.products = prodRes.products;
-        }
-      }
-      const posRes = await this.client.getPositions();
-      if ('positions' in posRes && Array.isArray(posRes.positions)) {
-        this.liveOpenPositions.clear();
-        for (const pos of posRes.positions) {
-          const size = Number(pos.size || 0);
-          if (size !== 0 && pos.product_symbol) {
-            this.liveOpenPositions.set(pos.product_symbol, pos);
-            if (pos.product_id) {
-              this.liveOpenPositions.set(`ID_${pos.product_id}`, pos);
-            }
+    if (this.inFlightPositionSync) {
+      return this.inFlightPositionSync;
+    }
+
+    this.inFlightPositionSync = (async () => {
+      try {
+        if (this.products.length === 0) {
+          const prodRes = await this.client.getProducts();
+          if ('products' in prodRes && Array.isArray(prodRes.products)) {
+            this.products = prodRes.products;
           }
         }
-        this.lastPositionSyncSuccess = true;
-        this.lastPositionSyncTime = Date.now();
-        await this.syncExchangePositionsWithLiveOrders();
-      } else {
-        this.lastPositionSyncSuccess = false;
+        const posRes = await this.client.getPositions();
+        if ('positions' in posRes && Array.isArray(posRes.positions)) {
+          const nextPositions = new Map<string, any>();
+          for (const pos of posRes.positions) {
+            const size = Number(pos.size || 0);
+            if (size === 0) continue;
+            const resolvedSymbol =
+              pos.product_symbol ||
+              pos.product?.symbol ||
+              (pos.product_id
+                ? this.products.find((p) => Number(p.id) === Number(pos.product_id))?.symbol
+                : undefined) ||
+              (pos.product_id ? `PID_${pos.product_id}` : '');
+            if (resolvedSymbol) {
+              const normalizedPos = pos.product_symbol ? pos : { ...pos, product_symbol: resolvedSymbol };
+              nextPositions.set(resolvedSymbol, normalizedPos);
+              if (pos.product_id) {
+                nextPositions.set(`ID_${pos.product_id}`, normalizedPos);
+              }
+            }
+          }
+          this.liveOpenPositions = nextPositions;
+          this.consecutivePositionSyncFailures = 0;
+          this.lastPositionSyncSuccess = true;
+          this.lastPositionSyncTime = Date.now();
+          if (this.connectionState !== 'CONNECTED' || this.lastAuthError) {
+            this.connectionState = 'CONNECTED';
+            this.lastAuthError = '';
+            this.db.updateConfig({ isConnected: true, authError: undefined });
+          }
+          await this.syncExchangePositionsWithLiveOrders();
+        } else {
+          this.consecutivePositionSyncFailures++;
+          const errStatus = (posRes as any)?.httpStatus;
+          const errMsg = String((posRes as any)?.message || '');
+          const isAuthFailure =
+            errStatus === 401 ||
+            errStatus === 403 ||
+            errMsg.toLowerCase().includes('invalid api key') ||
+            errMsg.toLowerCase().includes('ip');
+          const ageMs = this.lastPositionSyncTime > 0 ? Date.now() - this.lastPositionSyncTime : Infinity;
+          if (isAuthFailure || ageMs > 15000 || this.consecutivePositionSyncFailures >= 4) {
+            this.lastPositionSyncSuccess = false;
+          }
+        }
+      } catch (err) {
+        this.consecutivePositionSyncFailures++;
+        const ageMs = this.lastPositionSyncTime > 0 ? Date.now() - this.lastPositionSyncTime : Infinity;
+        if (ageMs > 15000 || this.consecutivePositionSyncFailures >= 4) {
+          this.lastPositionSyncSuccess = false;
+        }
+        console.warn('[SmartBotWorker] Live position sync error:', err);
+      } finally {
+        this.inFlightPositionSync = null;
       }
-    } catch (err) {
-      this.lastPositionSyncSuccess = false;
-      console.warn('[SmartBotWorker] Live position sync error:', err);
-    }
+    })();
+
+    return this.inFlightPositionSync;
   }
 
   /**
@@ -2317,14 +2552,15 @@ export class SmartBotWorker {
         continue;
       }
 
-      // Find if trade already exists
-      const existingTrade = openTrades.find(
-        (t) =>
-          t.coin === symbol ||
-          symbol.includes(t.coin) ||
-          t.orderId === `DELTA_POS_${pos.product_id}` ||
-          t.productId === pos.product_id
-      );
+      // Find if trade already exists using exact ID, orderId, exact symbol, or normalized symbol
+      const cleanSymbol = symbol.replace(/[-_/]/g, '').toUpperCase();
+      const existingTrade = openTrades.find((t) => {
+        if (pos.product_id && t.productId && Number(t.productId) === Number(pos.product_id)) return true;
+        if (pos.product_id && t.orderId === `DELTA_POS_${pos.product_id}`) return true;
+        if (t.coin === symbol) return true;
+        const cleanCoin = (t.coin || '').replace(/[-_/]/g, '').toUpperCase();
+        return cleanCoin === cleanSymbol;
+      });
 
       const prod = findMatchingProduct(symbol, pos.product_id, this.products);
       const contractValue = existingTrade?.contractValue || resolveContractValue(symbol, prod);
@@ -2455,12 +2691,15 @@ export class SmartBotWorker {
 
     // 2. Check for any previously OPEN exchange trades that have CLOSED on Delta Exchange
     for (const trade of exchangeOpenTrades) {
+      const cleanTradeCoin = (trade.coin || '').replace(/[-_/]/g, '').toUpperCase();
       const symbolMatch =
         this.liveOpenPositions.get(trade.coin) ||
         (trade.productId ? this.liveOpenPositions.get(`ID_${trade.productId}`) : undefined) ||
-        Array.from(this.liveOpenPositions.values()).find(
-          (p) => p.product_symbol === trade.coin || (p.product_symbol && trade.coin.includes(p.product_symbol))
-        );
+        Array.from(this.liveOpenPositions.values()).find((p) => {
+          if (trade.productId && p.product_id && Number(p.product_id) === Number(trade.productId)) return true;
+          const pSym = String(p.product_symbol || '').replace(/[-_/]/g, '').toUpperCase();
+          return Boolean(pSym && (pSym === cleanTradeCoin || p.product_symbol === trade.coin));
+        });
       const isStillOpenOnExchange = symbolMatch && Number(symbolMatch.size || 0) !== 0;
 
       if (!isStillOpenOnExchange) {
@@ -2785,9 +3024,13 @@ export class SmartBotWorker {
   }
 
   /**
-   * Immediately evaluates Auto Close rules across open Exchange & Bot Virtual trades
+   * Immediately evaluates Auto Close rules across open Exchange & Bot Virtual trades.
+   * Refreshes live Delta Exchange positions first when credentials are configured.
    */
   public async evaluateAutoCloseNow(): Promise<void> {
+    if (this.client.hasCredentials()) {
+      await this.syncPositionsFast().catch(() => {});
+    }
     await this.monitorActiveTrades();
   }
 
@@ -2795,6 +3038,19 @@ export class SmartBotWorker {
    * Monitor active trades for live PnL sync, Auto Close (Exchange Live + Bot Virtual), TP / SL hits, and 50% TP Progress
    */
   private async monitorActiveTrades(): Promise<void> {
+    if (this.inFlightMonitorTrades) {
+      return this.inFlightMonitorTrades;
+    }
+
+    this.inFlightMonitorTrades = this.runMonitorActiveTradesImpl();
+    try {
+      await this.inFlightMonitorTrades;
+    } finally {
+      this.inFlightMonitorTrades = null;
+    }
+  }
+
+  private async runMonitorActiveTradesImpl(): Promise<void> {
     const trades = this.db.getTrades();
     const openTrades = trades.filter((t) => t.status === 'OPEN');
 
@@ -2928,6 +3184,17 @@ export class SmartBotWorker {
               });
             }
           } else {
+            // Clear any prior stale/blocked warning once fresh live Delta Exchange position sync recovers
+            if (
+              trade.autoCloseNote &&
+              (trade.autoCloseNote.startsWith('Auto Close Blocked') ||
+                trade.autoCloseNote.startsWith('Exchange auto-close failed'))
+            ) {
+              trade.autoCloseNote = undefined;
+              this.db.saveTrade(trade);
+            }
+            this.db.resolveErrorsForCoin(trade.coin, 'autoClose');
+
             const livePnl = trade.pnlPercent || 0;
             const targetQty =
               config.autoCloseLotMode === 'CUSTOM' && config.autoCloseLotSize && config.autoCloseLotSize < trade.quantity
@@ -3059,6 +3326,9 @@ export class SmartBotWorker {
             }
           }
         }
+      } else if (trade.autoCloseNote && trade.autoCloseNote.startsWith('Auto Close Blocked')) {
+        trade.autoCloseNote = undefined;
+        this.db.saveTrade(trade);
       }
 
       if (!isExchangeAlreadyClosed) {

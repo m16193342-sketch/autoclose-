@@ -96,9 +96,10 @@ export class FutureSetupEngine {
       (ticker.mark_price ? parseFloat(String(ticker.mark_price)) : candles[candles.length - 1].close);
     if (!currentPrice || currentPrice <= 0) return null;
 
-    // 1. Liquidity Gate: Reject illiquid contracts prone to slippage & wick hunts
-    const turnover = ticker.turnover || (ticker.volume ? ticker.volume * currentPrice : 0);
-    if (turnover > 0 && turnover < 50000) {
+    // 1. Liquidity Gate: Reject dead zero-liquidity contracts prone to extreme slippage & wick hunts
+    const rawTurnover = Number((ticker as any).turnover_usd ?? ticker.turnover ?? 0);
+    const turnover = rawTurnover > 0 ? rawTurnover : (ticker.volume ? ticker.volume * currentPrice : 0);
+    if (turnover > 0 && turnover < 10000) {
       return null;
     }
 

@@ -970,22 +970,38 @@ export function createApiRouter(worker: SmartBotWorker): Router {
 
   // 14. Backtest Engine
   router.post('/backtest', async (req, res) => {
-    const params = req.body;
+    const params = req.body || {};
     const candlesCache = worker.getCandleCache();
     const candleObj: Record<string, any[]> = {};
-    for (const [sym, c] of candlesCache.entries()) {
-      candleObj[sym] = c;
-    }
-
-    // If cache is small, fetch BTC candles on the fly
-    if (Object.keys(candleObj).length === 0 || !candleObj['BTCUSD']) {
-      const to = Math.floor(Date.now() / 1000);
-      const from = to - 86400 * 30; // 30 days
-      const cRes = await client.getCandles('BTCUSD', '15', from, to);
-      if ('candles' in cRes) {
-        candleObj['BTCUSD'] = cRes.candles;
+    for (const [cacheKey, c] of candlesCache.entries()) {
+      const baseSym = cacheKey.replace(/_(15|30|60|240|1D)$/i, '');
+      if (!candleObj[baseSym] || c.length > candleObj[baseSym].length) {
+        candleObj[baseSym] = c;
       }
     }
+
+    const to = Math.floor(Date.now() / 1000);
+    const from = to - 86400 * 30; // 30 days
+    const targetSym = params.symbol && params.symbol !== 'ALL' ? String(params.symbol) : 'BTCUSD';
+
+    // Ensure requested symbol (or core coins for ALL) has real Delta candles on the fly
+    const symbolsToEnsure =
+      params.symbol === 'ALL' && Object.keys(candleObj).length < 2
+        ? ['BTCUSD', 'ETHUSD', 'SOLUSD']
+        : targetSym === 'BTCUSD'
+        ? ['BTCUSD']
+        : [targetSym, 'BTCUSD'];
+
+    await Promise.all(
+      symbolsToEnsure
+        .filter((sym) => !candleObj[sym] || candleObj[sym].length < 50)
+        .map(async (sym) => {
+          const cRes = await client.getCandles(sym, '60', from, to);
+          if ('candles' in cRes && cRes.candles.length > 0) {
+            candleObj[sym] = cRes.candles;
+          }
+        })
+    );
 
     const forensics = db.getForensics();
     const result = backtestEngine.runBacktest(params, candleObj, forensics);
