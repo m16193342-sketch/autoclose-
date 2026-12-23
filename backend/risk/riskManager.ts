@@ -81,8 +81,17 @@ export class RiskManager {
     availableBalance: number,
     maxInstrumentLeverage = 100,
     product?: DeltaProduct | null,
-    isManual = false
+    isManual = false,
+    executionDomain?: 'EXCHANGE_LIVE' | 'BOT_VIRTUAL'
   ): RiskValidationResult {
+    const domainTrades = executionDomain
+      ? activeTrades.filter((t) =>
+          executionDomain === 'EXCHANGE_LIVE'
+            ? t.executionType === 'EXCHANGE_LIVE' || Boolean(t.isExchange)
+            : t.executionType !== 'EXCHANGE_LIVE' && !t.isExchange
+        )
+      : activeTrades;
+
     // 1. Max Daily Loss Guard
     if (currentDailyLoss >= config.maxDailyLoss) {
       return {
@@ -95,12 +104,12 @@ export class RiskManager {
       };
     }
 
-    // 2. Max Open Trades Guard
-    const openTradeCount = activeTrades.filter((t) => t.status === 'OPEN').length;
+    // 2. Max Open Trades Guard (isolated per domain when executionDomain is specified)
+    const openTradeCount = domainTrades.filter((t) => t.status === 'OPEN').length;
     if (openTradeCount >= config.maxOpenTrades) {
       return {
         allowed: false,
-        blockReason: `MAX OPEN TRADES REACHED (${openTradeCount}/${config.maxOpenTrades}). Order blocked until existing positions close.`,
+        blockReason: `MAX OPEN TRADES REACHED (${openTradeCount}/${config.maxOpenTrades}${executionDomain ? ` ${executionDomain === 'EXCHANGE_LIVE' ? 'Live' : 'Bot'}` : ''}). Order blocked until existing positions close.`,
         calculatedLeverage: 1,
         calculatedQuantity: 0,
         calculatedCapitalRequired: 0,

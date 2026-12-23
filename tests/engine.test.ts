@@ -1713,3 +1713,225 @@ test('27. Full Delta Futures Universe Discovery: Scans all 260+ coins beyond 110
   }
 });
 
+test('28. Permanent Live Mode & Auto Trade: Transient connection glitches and restarts NEVER auto-disable Live Mode or Auto Trade', async () => {
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-permanent-live-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      apiKey: 'demo_key_123',
+      apiSecret: 'demo_secret_456',
+      isConnected: true,
+      isReadMode: false,
+      autoTradeEnabled: true,
+    });
+
+    const worker = new SmartBotWorker(db);
+    (worker as any).botStatus = 'PAUSED';
+    (worker as any).connectionState = 'CONNECTED';
+    (worker as any).lastAuthCheckTime = 0;
+    (worker as any).client = {
+      hasCredentials: () => true,
+      getProducts: async () => ({ products: [] }),
+      getTickers: async () => ({ tickers: [] }),
+      getBalances: async () => ({ balances: [] }),
+      getPositions: async () => ({ positions: [] }),
+      getRateLimitBackoffRemainingMs: () => 0,
+      testConnection: async () => ({
+        success: false,
+        error: 'Request timeout after 12000ms (HTTP 504)',
+      }),
+    };
+
+    // Simulate 1st, 2nd, and 3rd transient timeout failures
+    for (let i = 0; i < 3; i++) {
+      (worker as any).lastAuthCheckTime = 0;
+      await (worker as any).runLoopCycle();
+      const cfgAfter = db.getConfig();
+      assert.equal(cfgAfter.isReadMode, false, `Attempt ${i + 1}: isReadMode MUST stay false (Live Order Mode)`);
+      assert.equal(cfgAfter.autoTradeEnabled, true, `Attempt ${i + 1}: autoTradeEnabled MUST stay true`);
+    }
+
+    // Reload BotDatabase from disk with isConnected=false and valid credentials -> MUST preserve Live Mode & Auto Trade
+    const dbReloaded = new BotDatabase(tmpDir);
+    const reloadedCfg = dbReloaded.getConfig();
+    assert.equal(reloadedCfg.isReadMode, false, 'Reload with credentials MUST preserve Live Order Mode');
+    assert.equal(reloadedCfg.autoTradeEnabled, true, 'Reload with credentials MUST preserve Auto Trade ON');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('29. Strict Exchange-TF Isolation & Domain-Isolated Risk Slots: BOT_VIRTUAL trades never block EXCHANGE_LIVE trades and non-selected TFs never place live orders', async () => {
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-tf-isolation-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      apiKey: 'live_key',
+      apiSecret: 'live_secret',
+      isConnected: true,
+      isReadMode: false,
+      autoTradeEnabled: true,
+      maxOpenTrades: 2,
+      maxDailyLoss: 50,
+      tradingCapital: 20,
+      manualLeverage: 10,
+      leverageMode: 'MANUAL',
+      botScanningTimeframes: ['15m', '30m', '1h', '4h', '1d'],
+      exchangeScanningTimeframes: ['30m', '1h'],
+    });
+
+    // Fill maxOpenTrades (2/2) with BOT_VIRTUAL trades + -$100 simulated loss
+    for (const [idx, coin] of ['VIRT1USD', 'VIRT2USD'].entries()) {
+      db.saveTrade({
+        tradeId: `TRD_VIRT_${idx}`,
+        setupId: `SUP_VIRT_${idx}`,
+        coin,
+        side: 'BUY',
+        entryPrice: 100,
+        quantity: 1,
+        leverage: 10,
+        capitalUsed: 10,
+        sl: 95,
+        tp: 115,
+        status: 'OPEN',
+        executionType: 'BOT_VIRTUAL',
+        isExchange: false,
+        realizedPnl: -60,
+        unrealizedPnl: 0,
+        entryTime: new Date().toISOString(),
+        timeframe: '15m',
+      } as any);
+    }
+
+    const placedLiveOrders: any[] = [];
+    const worker = new SmartBotWorker(db);
+    (worker as any).connectionState = 'CONNECTED';
+    (worker as any).cachedAvailableBalance = 500;
+    (worker as any).products = [
+      { id: 101, symbol: 'SOLUSD', tick_size: '0.01', contract_value: '1', max_leverage_notional: '100000' },
+      { id: 102, symbol: 'ADAUSD', tick_size: '0.0001', contract_value: '1', max_leverage_notional: '100000' },
+    ];
+    (worker as any).liveTickers.set('SOLUSD', { symbol: 'SOLUSD', product_id: 101, close: 150, mark_price: '150' });
+    (worker as any).liveTickers.set('ADAUSD', { symbol: 'ADAUSD', product_id: 102, close: 0.5, mark_price: '0.5' });
+    (worker as any).client = {
+      hasCredentials: () => true,
+      getRateLimitBackoffRemainingMs: () => 0,
+      setLeverage: async () => ({ success: true }),
+      placeOrder: async (payload: any) => {
+        placedLiveOrders.push(payload);
+        return { order: { id: 888001, average_fill_price: String(payload.limit_price || 150), paid_commission: '0.01' } };
+      },
+      placeBracketOrder: async () => ({ success: true }),
+      getPositions: async () => ({ positions: [] }),
+      getOrders: async () => ({ orders: [] }),
+    };
+
+    // 1. Autonomous 15m setup (NOT in exchangeScanningTimeframes ['30m','1h']) MUST NOT place a live exchange order
+    const setup15m: any = {
+      id: 'SUP_ADA_15M',
+      coin: 'ADAUSD',
+      productId: 102,
+      timeframe: '15m',
+      direction: 'BUY/LONG',
+      entryPrice: 0.5,
+      triggerPrice: 0.5,
+      currentPrice: 0.5,
+      sl: 0.48,
+      tp1: 0.54,
+      tp2: 0.58,
+      riskReward: 4,
+      score: 92,
+      status: 'TRIGGERED',
+      createdAt: new Date().toISOString(),
+    };
+    await worker.executeSetupTrade(setup15m, false);
+    assert.equal(placedLiveOrders.length, 0, '15m setup outside exchangeScanningTimeframes MUST NEVER place a live Delta order');
+
+    // 2. Autonomous 1h setup (IN exchangeScanningTimeframes ['30m','1h']) MUST execute LIVE despite 2 open BOT_VIRTUAL trades & -$120 virtual loss
+    const setup1h: any = {
+      id: 'SUP_SOL_1H',
+      coin: 'SOLUSD',
+      productId: 101,
+      timeframe: '1h',
+      direction: 'BUY/LONG',
+      entryPrice: 150,
+      triggerPrice: 150,
+      currentPrice: 150,
+      sl: 145,
+      tp1: 160,
+      tp2: 170,
+      riskReward: 4,
+      score: 94,
+      status: 'TRIGGERED',
+      createdAt: new Date().toISOString(),
+    };
+    const res1h = await worker.executeSetupTrade(setup1h, false);
+    assert.equal(res1h.success, true, `1h live setup should succeed despite BOT_VIRTUAL slots/losses: ${res1h.error || ''}`);
+    assert.equal(placedLiveOrders.length, 1, '1h setup inside exchangeScanningTimeframes MUST place a live order on Delta Exchange');
+    assert.equal(placedLiveOrders[0].product_id, 101);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('30. Rate-Limit Backoff Protection: HTTP 429 pauses background candle bursts so position sync stays fresh (<15s)', async () => {
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-backoff-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      scanningTimeframe: '1h',
+      botScanningTimeframes: ['1h'],
+      exchangeScanningTimeframes: ['1h'],
+    });
+    const worker = new SmartBotWorker(db);
+    (worker as any).products = [
+      { id: 1, symbol: 'BTCUSD', contract_type: 'perpetual_futures', trading_status: 'operational', tick_size: '0.5', contract_value: '0.001' },
+    ];
+    (worker as any).lastProductsRefreshTime = Date.now();
+    (worker as any).liveTickers.set('BTCUSD', {
+      symbol: 'BTCUSD',
+      product_id: 1,
+      contract_type: 'perpetual_futures',
+      close: 90000,
+      mark_price: '90000',
+      volume: 1000,
+      turnover: 90000000,
+    });
+
+    let candleCalls = 0;
+    (worker as any).client = {
+      hasCredentials: () => true,
+      getRateLimitBackoffRemainingMs: () => 12000,
+      getProducts: async () => ({ products: [] }),
+      getCandles: async () => {
+        candleCalls++;
+        return { candles: [] };
+      },
+    };
+
+    await worker.scanAndCreateSetups();
+    assert.equal(candleCalls, 0, 'scanAndCreateSetups MUST pause candle bursts while HTTP 429 backoff is active');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

@@ -59,7 +59,9 @@ export class SmartBotWorker {
   private connectionState: 'CONNECTED' | 'DISCONNECTED' | 'CONNECTING' | 'ERROR' = 'DISCONNECTED';
   private botStatus: 'RUNNING' | 'PAUSED' | 'HALTED' | 'RECOVERING' = 'PAUSED';
   private lastAuthCheckTime = 0;
+  private consecutiveAuthFailures = 0;
   private lastAuthError = '';
+  private lastAutoCloseRetrySyncAt = 0;
   private autoCloseWarningLoggedAt: Map<string, number> = new Map();
 
   // Closed-candle cache with timeframe-aware TTL & round-robin cursor so ALL 252+ Delta coins scan without starvation
@@ -796,6 +798,7 @@ export class SmartBotWorker {
           this.lastAuthCheckTime = Date.now();
           const connTest = await this.client.testConnection();
           if (connTest.success) {
+            this.consecutiveAuthFailures = 0;
             this.connectionState = 'CONNECTED';
             this.lastAuthError = '';
             this.lastPingMs = connTest.latencyMs || 120;
@@ -810,23 +813,35 @@ export class SmartBotWorker {
               }
             }
           } else {
-            this.connectionState = 'ERROR';
-            this.lastAuthError = connTest.error || 'Authentication signature or IP restriction error';
-            const currentCfg = this.db.getConfig();
-            const shouldDisarm = currentCfg.autoTradeEnabled || !currentCfg.isReadMode;
-            if (shouldDisarm) {
-              console.warn(`[SmartBotWorker] Delta Exchange connection issue (${this.lastAuthError}). Switching to Read-Only simulation mode for safety.`);
+            this.consecutiveAuthFailures++;
+            const errMsg = connTest.error || 'Authentication signature or IP restriction error';
+            this.lastAuthError = errMsg;
+            const lowerErr = errMsg.toLowerCase();
+            const isHardAuthError =
+              lowerErr.includes('http 401') ||
+              lowerErr.includes('http 403') ||
+              lowerErr.includes('invalid_api_key') ||
+              lowerErr.includes('invalid api key') ||
+              lowerErr.includes('ip_not_whitelisted') ||
+              lowerErr.includes('unauthorized');
+
+            // NEVER automatically disable Live Mode (isReadMode) or Auto Trade (autoTradeEnabled) on transient errors!
+            // Those settings remain permanently armed until the user explicitly turns them off.
+            if (isHardAuthError || this.consecutiveAuthFailures >= 3) {
+              this.connectionState = 'ERROR';
+              this.db.updateConfig({
+                isConnected: false,
+                authError: this.lastAuthError,
+              });
+            } else {
+              console.warn(`[SmartBotWorker] Transient connection check issue (${this.consecutiveAuthFailures}/3): ${errMsg}. Keeping Live Mode & Auto Trade armed.`);
             }
-            this.db.updateConfig({
-              isConnected: false,
-              authError: this.lastAuthError,
-              ...(shouldDisarm ? { autoTradeEnabled: false, isReadMode: true } : {}),
-            });
           }
         }
 
-        // Periodically fetch real wallet balances every 10s if connected
-        if (this.connectionState === 'CONNECTED' && Date.now() - this.lastBalanceCheckTime > 10000) {
+        // Periodically fetch real wallet balances every 10s if connected and not in rate-limit backoff
+        const backoffMsForBal = this.client.getRateLimitBackoffRemainingMs?.() || 0;
+        if (this.connectionState === 'CONNECTED' && backoffMsForBal <= 0 && Date.now() - this.lastBalanceCheckTime > 10000) {
           this.lastBalanceCheckTime = Date.now();
           try {
             const balRes = await this.client.getBalances();
@@ -887,8 +902,8 @@ export class SmartBotWorker {
         await this.scanAndCreateSetups();
       }
 
-      // 7. Scan 24H Movers for Move Forensics (Periodic, every 30s)
-      if (Date.now() - this.lastForensicsTime > 30000) {
+      // 7. Scan 24H Movers for Move Forensics (Periodic, every 30s — paused during HTTP 429 backoff)
+      if (Date.now() - this.lastForensicsTime > 30000 && (this.client.getRateLimitBackoffRemainingMs?.() || 0) <= 0) {
         this.lastForensicsTime = Date.now();
         await this.runMoveForensicsScan();
       }
@@ -1024,6 +1039,7 @@ export class SmartBotWorker {
    * with all 13 quantitative dimensions, verified live news sources, and "Kab Setup Banega" calculation.
    */
   private async runMoveForensicsScan(): Promise<void> {
+    if ((this.client.getRateLimitBackoffRemainingMs?.() || 0) > 0) return;
     const futuresTickers = this.getLiveFuturesTickers();
     const movers = futuresTickers
       .filter((t) => Math.abs(t.price_change_percent_24h || 0) >= 3.5)
@@ -1091,9 +1107,22 @@ export class SmartBotWorker {
 
     if (activeSetups.length === 0) return;
 
-    // Timeframe priority ranking (Higher timeframes 1d > 4h > 1h > 30m > 15m prioritized for higher structural confluence)
+    const exchangeTfs: string[] =
+      config.exchangeScanningTimeframes && config.exchangeScanningTimeframes.length > 0
+        ? config.exchangeScanningTimeframes
+        : [config.scanningTimeframe || '1h'];
+
+    // Priority ranking:
+    // 1. Exchange-selected timeframes FIRST (so Bot-only setups never starve Live Exchange execution)
+    // 2. Highest quantitative confluence score descending (best setups execute first)
+    // 3. Higher timeframe structural confluence descending (1d > 4h > 1h > 30m > 15m)
     const tfRank: Record<string, number> = { '1d': 5, '4h': 4, '1h': 3, '30m': 2, '15m': 1 };
     activeSetups.sort((a, b) => {
+      const aEx = exchangeTfs.includes(a.timeframe || '15m') ? 1 : 0;
+      const bEx = exchangeTfs.includes(b.timeframe || '15m') ? 1 : 0;
+      if (aEx !== bEx) return bEx - aEx;
+      const scoreDiff = (b.score || 0) - (a.score || 0);
+      if (Math.abs(scoreDiff) > 0.01) return scoreDiff;
       const rankA = tfRank[a.timeframe || '15m'] || 1;
       const rankB = tfRank[b.timeframe || '15m'] || 1;
       return rankB - rankA;
@@ -1208,9 +1237,18 @@ export class SmartBotWorker {
           continue;
         }
 
-        // Respect maxOpenTrades cap before triggering so good setups aren't wasted or turned into excess trades
-        const currentOpenCount = this.db.getTrades().filter((t) => t.status === 'OPEN').length;
-        if (currentOpenCount >= (config.maxOpenTrades || 3)) {
+        // Respect maxOpenTrades cap STRICTLY PER EXECUTION DOMAIN so BOT_VIRTUAL trades never block EXCHANGE_LIVE trades
+        const isExchangeCandidate =
+          exchangeTfs.includes(setup.timeframe || '15m') &&
+          !config.isReadMode &&
+          Boolean(config.autoTradeEnabled) &&
+          this.connectionState === 'CONNECTED';
+        const domainOpenCount = this.db.getTrades().filter((t) => {
+          if (t.status !== 'OPEN') return false;
+          const isLiveTrade = t.executionType === 'EXCHANGE_LIVE' || Boolean(t.isExchange);
+          return isExchangeCandidate ? isLiveTrade : !isLiveTrade;
+        }).length;
+        if (domainOpenCount >= (config.maxOpenTrades || 3)) {
           continue;
         }
 
@@ -1263,6 +1301,11 @@ export class SmartBotWorker {
           Date.now() - this.lastProductsRefreshTime > this.PRODUCTS_REFRESH_INTERVAL_MS)
       ) {
         await this.refreshProductsIfNeeded(true);
+      }
+
+      // Pause background candle bursts while Delta Exchange HTTP 429/5xx backoff is active so position sync recovers immediately
+      if ((this.client.getRateLimitBackoffRemainingMs?.() || 0) > 0) {
+        return;
       }
 
       const config = this.db.getConfig();
@@ -1383,8 +1426,8 @@ export class SmartBotWorker {
         '4h': { resolution: '1D', lookbackSec: 17366400, intervalMs: 86400000, label: '1d' },
       };
 
-      // Polite per-timeframe uncached fetch budget so 252+ coins complete smoothly via round-robin without 429s
-      const perTfUncachedBudget = Math.max(45, Math.min(85, Math.floor(150 / Math.max(1, allTargetTimeframes.length))));
+      // Polite per-timeframe uncached fetch budget so 252+ coins complete smoothly via round-robin without starving position sync / 429s
+      const perTfUncachedBudget = Math.max(30, Math.min(70, Math.floor(140 / Math.max(1, allTargetTimeframes.length))));
 
       // Iterate through each active timeframe configured for Bot and Exchange setups
       for (const tf of allTargetTimeframes) {
@@ -1505,8 +1548,14 @@ export class SmartBotWorker {
 
           this.scanRotationCursor.set(tf, (lastVisitedEligibleIdx + 1) % totalEligible);
 
-          const BATCH_SIZE = 5;
+          const BATCH_SIZE = this.client.hasCredentials() ? 3 : 5;
           for (let b = 0; b < selectedToFetch.length; b += BATCH_SIZE) {
+            if ((this.client.getRateLimitBackoffRemainingMs?.() || 0) > 0) {
+              break;
+            }
+            if (b > 0 && this.client.hasCredentials()) {
+              await new Promise((r) => setTimeout(r, 180));
+            }
             if (this.client.hasCredentials() && Date.now() - this.lastPositionSyncTime > 5000) {
               await this.syncPositionsFast().catch(() => {});
               await this.monitorActiveTrades().catch(() => {});
@@ -1565,6 +1614,13 @@ export class SmartBotWorker {
 
         const coinsToEvaluate = [...cachedEvalList, ...fetchedEvalList];
         let freshOrderbookFetches = 0;
+        const MAX_WAITING_SETUPS_PER_TF = 10;
+        const MAX_ELITE_WAITING_SETUPS_PER_TF = 14;
+        let waitingCountOnTf = existingSetups.filter(
+          (s) =>
+            (s.timeframe || '15m') === tf &&
+            ['WATCHING', 'NEAR SETUP', 'TRIGGER APPROACHING'].includes(s.status)
+        ).length;
 
         for (const { prod, tick: ticker, candles, htfCandles } of coinsToEvaluate) {
           if (this.client.hasCredentials() && Date.now() - this.lastPositionSyncTime > 5000) {
@@ -1607,7 +1663,8 @@ export class SmartBotWorker {
             oiChangePct,
           };
 
-          const minConfluenceRequired = Math.max(84, dynamicFilter.requiredConfluenceScore);
+          // Raise live quality threshold to eliminate noisy 50-80 setup floods (effective floor 88/100)
+          const minConfluenceRequired = Math.max(90, dynamicFilter.requiredConfluenceScore);
 
           let newSetup = this.setupEngine.evaluateInstrument(
             prod,
@@ -1624,7 +1681,7 @@ export class SmartBotWorker {
             liveContext
           );
 
-          if (newSetup && !obSnapshot && freshOrderbookFetches < 12) {
+          if (newSetup && !obSnapshot && freshOrderbookFetches < 20) {
             freshOrderbookFetches++;
             const liveOb = await this.fetchOrderbookCached(prod.symbol);
             if (liveOb) {
@@ -1646,9 +1703,16 @@ export class SmartBotWorker {
           }
 
           if (newSetup) {
+            // Enforce per-timeframe waiting-setup cap so 30m/1h stay focused on ONLY top-tier setups
+            const isElite = (newSetup.score || 0) >= 94;
+            const capLimit = isElite ? MAX_ELITE_WAITING_SETUPS_PER_TF : MAX_WAITING_SETUPS_PER_TF;
+            if (waitingCountOnTf >= capLimit) {
+              continue;
+            }
             newSetup.triggerPrice = newSetup.entryPrice;
             newSetup.timeframe = tf;
             activeCoins.add(newSetup.coin);
+            waitingCountOnTf++;
             this.db.saveSetup(newSetup);
             console.log(
               `[SmartBotWorker] 6-Engine Quant Setup Created for ${newSetup.coin} (${tf}, Strategy ${newSetup.strategy}, Score ${newSetup.score}/100): ${newSetup.direction} @ $${newSetup.entryPrice}, SL=$${newSetup.sl}, TP1=$${newSetup.tp1}, TP2=$${newSetup.tp2}`
@@ -1696,7 +1760,9 @@ export class SmartBotWorker {
       ? config.exchangeScanningTimeframes
       : [config.scanningTimeframe || '15m'];
 
-    const isExplicitBot = executionPreference === 'BOT' || (!executionPreference && !exchangeTfs.includes(setup.timeframe || '15m'));
+    const isExplicitBot =
+      executionPreference === 'BOT' ||
+      (!isManual && !executionPreference && !exchangeTfs.includes(setup.timeframe || '15m'));
 
     // ENFORCE STRICT SINGLE ACTIVE TRADE PER COIN (Multi-timeframe mutual exclusivity)
     if (!isManual) {
@@ -1744,9 +1810,23 @@ export class SmartBotWorker {
     let effectiveTargetTp = originalTargetTp;
     let effectiveTargetSl = originalTargetSl;
 
-    // Pre-execution risk limits check (enforced across BOTH Bot Virtual and Live Exchange so maxOpenTrades / maxDailyLoss are respected)
+    // Determine execution domain strictly so BOT_VIRTUAL trades never steal maxOpenTrades / dailyLoss budget from EXCHANGE_LIVE
+    const willRouteToBot =
+      isExplicitBot ||
+      !this.client.hasCredentials() ||
+      !(config.isConnected && this.connectionState === 'CONNECTED') ||
+      config.isReadMode ||
+      (!isManual && !config.autoTradeEnabled);
+    const executionDomain: 'EXCHANGE_LIVE' | 'BOT_VIRTUAL' = willRouteToBot ? 'BOT_VIRTUAL' : 'EXCHANGE_LIVE';
+    const domainTrades = trades.filter((t) =>
+      executionDomain === 'EXCHANGE_LIVE'
+        ? t.executionType === 'EXCHANGE_LIVE' || Boolean(t.isExchange)
+        : t.executionType !== 'EXCHANGE_LIVE' && !t.isExchange
+    );
+
+    // Pre-execution risk limits check (domain-isolated across Bot Virtual vs Live Exchange)
     const maxLeverage = prod?.max_leverage_notional ? 50 : 100;
-    const dailyPnl = trades.reduce((sum, t) => sum + (t.realizedPnl || 0), 0);
+    const dailyPnl = domainTrades.reduce((sum, t) => sum + (t.realizedPnl || 0), 0);
     const currentDailyLoss = dailyPnl < 0 ? Math.abs(dailyPnl) : 0;
     const riskCheck = this.riskManager.validateTrade(
       setup,
@@ -1756,7 +1836,8 @@ export class SmartBotWorker {
       this.cachedAvailableBalance,
       maxLeverage,
       prod,
-      isManual
+      isManual,
+      executionDomain
     );
 
     if (!riskCheck.allowed) {
@@ -3056,7 +3137,7 @@ export class SmartBotWorker {
 
     for (const trade of openTrades) {
       const ticker = this.getTickerForCoin(trade.coin);
-      const exchangePos = this.getExchangePositionForTrade(trade);
+      let exchangePos = this.getExchangePositionForTrade(trade);
       const prod = findMatchingProduct(trade.coin, trade.productId, this.products);
       const contractValue = trade.contractValue || resolveContractValue(trade.coin, prod);
       trade.contractValue = contractValue;
@@ -3147,11 +3228,28 @@ export class SmartBotWorker {
         const isLiveExchangeTrade = trade.executionType === 'EXCHANGE_LIVE' || Boolean(trade.isExchange);
         if (isLiveExchangeTrade) {
           const hasValidCreds = this.client.hasCredentials() && this.connectionState === 'CONNECTED' && !this.lastAuthError;
-          const isPosSyncFresh =
+          let isPosSyncFresh =
             this.lastPositionSyncSuccess &&
             this.lastPositionSyncTime > 0 &&
             Date.now() - this.lastPositionSyncTime <= 15000;
-          const hasVerifiedLivePosition = Boolean(exchangePos) && Number(exchangePos.size || 0) !== 0;
+          let hasVerifiedLivePosition = Boolean(exchangePos) && Number(exchangePos.size || 0) !== 0;
+
+          // Self-heal stale feed immediately in live running mode before emitting an Auto Close Blocked warning
+          if (
+            hasValidCreds &&
+            !isPosSyncFresh &&
+            this.isRunning &&
+            Date.now() - this.lastAutoCloseRetrySyncAt > 5000
+          ) {
+            this.lastAutoCloseRetrySyncAt = Date.now();
+            await this.syncPositionsFast().catch(() => {});
+            exchangePos = this.getExchangePositionForTrade(trade);
+            isPosSyncFresh =
+              this.lastPositionSyncSuccess &&
+              this.lastPositionSyncTime > 0 &&
+              Date.now() - this.lastPositionSyncTime <= 15000;
+            hasVerifiedLivePosition = Boolean(exchangePos) && Number(exchangePos.size || 0) !== 0;
+          }
 
           if (!hasValidCreds || !isPosSyncFresh || !hasVerifiedLivePosition) {
             const warnReason = !hasValidCreds

@@ -181,8 +181,6 @@ export function createApiRouter(worker: SmartBotWorker): Router {
       db.updateConfig({
         isConnected: false,
         authError: result.error,
-        autoTradeEnabled: false,
-        isReadMode: true,
       });
       worker.setConnectionState('ERROR');
       db.logError({

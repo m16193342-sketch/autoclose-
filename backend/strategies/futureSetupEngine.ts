@@ -99,7 +99,7 @@ export class FutureSetupEngine {
     // 1. Liquidity Gate: Reject dead zero-liquidity contracts prone to extreme slippage & wick hunts
     const rawTurnover = Number((ticker as any).turnover_usd ?? ticker.turnover ?? 0);
     const turnover = rawTurnover > 0 ? rawTurnover : (ticker.volume ? ticker.volume * currentPrice : 0);
-    if (turnover > 0 && turnover < 10000) {
+    if (turnover > 0 && turnover < 50000) {
       return null;
     }
 
@@ -107,7 +107,7 @@ export class FutureSetupEngine {
     if (ticker.quotes?.best_ask_price && ticker.quotes?.best_bid_price) {
       const ask = parseFloat(ticker.quotes.best_ask_price);
       const bid = parseFloat(ticker.quotes.best_bid_price);
-      if (bid > 0 && ask > bid && ((ask - bid) / bid) * 100 > 0.8) {
+      if (bid > 0 && ask > bid && ((ask - bid) / bid) * 100 > 0.6) {
         return null;
       }
     }
@@ -135,7 +135,7 @@ export class FutureSetupEngine {
     const entropy = calculateShannonEntropy(closes, 10);
 
     const l2Metrics = computeL2OrderFlowImbalance(marketContext?.orderbook, 20);
-    if (l2Metrics.available && l2Metrics.spreadPct > 0.65) {
+    if (l2Metrics.available && l2Metrics.spreadPct > 0.45) {
       return null; // Live L2 spread too wide
     }
     const candleCvd = computeCandleCvdAndAbsorption(candles);
@@ -631,8 +631,8 @@ export class FutureSetupEngine {
     }
     rawScore += pcdBonus;
 
-    // Strict Composite Quality Threshold
-    const minScore = Math.max(82, requiredConfluenceScore - 2);
+    // Strict Composite Quality Threshold (honors caller floor; live worker passes >=90 -> effective 88/100)
+    const minScore = Math.max(72, requiredConfluenceScore - 2);
     if (rawScore < minScore) {
       return null;
     }
@@ -765,7 +765,8 @@ export class FutureSetupEngine {
       liquidityLogOdds,
     ]);
 
-    if (bayesian.posteriorPct < 51) {
+    const minBayesWin = requiredConfluenceScore >= 85 ? 55 : 51;
+    if (bayesian.posteriorPct < minBayesWin) {
       return null;
     }
 

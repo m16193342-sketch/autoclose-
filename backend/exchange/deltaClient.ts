@@ -29,6 +29,15 @@ export class DeltaExchangeClient {
   private environment: DeltaEnvironment;
   private baseUrl: string;
   private static cachedPublicIp: string = '';
+  private rateLimitBackoffUntil = 0;
+
+  public getRateLimitBackoffRemainingMs(): number {
+    return Math.max(0, this.rateLimitBackoffUntil - Date.now());
+  }
+
+  public clearRateLimitBackoff(): void {
+    this.rateLimitBackoffUntil = 0;
+  }
 
   constructor(credentials?: DeltaApiCredentials) {
     this.apiKey = credentials?.apiKey?.trim() || '';
@@ -179,7 +188,8 @@ export class DeltaExchangeClient {
     endpoint: string,
     params?: Record<string, string | number | boolean | undefined>,
     body?: Record<string, unknown>,
-    isPrivate = false
+    isPrivate = false,
+    timeoutMs = 12000
   ): Promise<{ data: T; latencyMs: number } | DeltaApiError> {
     const startTime = Date.now();
     let path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
@@ -228,7 +238,8 @@ export class DeltaExchangeClient {
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 12000);
+      const effectiveTimeout = Math.max(2000, timeoutMs);
+      const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
 
       const response = await fetch(fullUrl, {
         method,
@@ -250,6 +261,18 @@ export class DeltaExchangeClient {
       }
 
       if (!response.ok) {
+        if (response.status === 429) {
+          const retryAfterHeader = response.headers.get('retry-after');
+          const parsedRetrySec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+          const backoffMs =
+            Number.isFinite(parsedRetrySec) && parsedRetrySec > 0
+              ? Math.min(60000, parsedRetrySec * 1000)
+              : 15000;
+          this.rateLimitBackoffUntil = Math.max(this.rateLimitBackoffUntil, Date.now() + backoffMs);
+        } else if (response.status === 502 || response.status === 503 || response.status === 504) {
+          this.rateLimitBackoffUntil = Math.max(this.rateLimitBackoffUntil, Date.now() + 5000);
+        }
+
         const deltaErrorCode = parsedJson?.error?.code || parsedJson?.code;
         let errorMsg = '';
 
@@ -296,7 +319,7 @@ export class DeltaExchangeClient {
     } catch (err: any) {
       const isAbort = err.name === 'AbortError';
       const cleanMsg = isAbort
-        ? 'Delta API request timed out (12s limit exceeded)'
+        ? `Delta API request timed out (${Math.round(timeoutMs / 1000)}s limit exceeded)`
         : this.sanitizeErrorMessage(err?.message || String(err));
 
       return {
@@ -486,7 +509,7 @@ export class DeltaExchangeClient {
       }
     | DeltaApiError
   > {
-    const res = await this.request<any[]>('GET', '/v2/positions/margined', undefined, undefined, true);
+    const res = await this.request<any[]>('GET', '/v2/positions/margined', undefined, undefined, true, 6500);
     if ('isError' in res) return res;
 
     const list = Array.isArray(res.data) ? res.data : [];

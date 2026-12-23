@@ -269,10 +269,14 @@ export class BotDatabase {
         if (!mergedConfig.apiSecret && process.env.DELTA_API_SECRET) {
           mergedConfig.apiSecret = process.env.DELTA_API_SECRET;
         }
-        if (!mergedConfig.apiKey || !mergedConfig.apiSecret || !mergedConfig.isConnected) {
+        if (!mergedConfig.apiKey || !mergedConfig.apiSecret) {
           mergedConfig.isConnected = false;
           mergedConfig.isReadMode = true;
           mergedConfig.autoTradeEnabled = false;
+        } else if (!mergedConfig.isConnected) {
+          // Preserve user's explicit Live Mode & Auto Trade choices across restarts;
+          // live order execution stays safely gated on live connectionState === 'CONNECTED'
+          mergedConfig.isConnected = false;
         }
         if (!mergedConfig.botScanningTimeframes || mergedConfig.botScanningTimeframes.length === 0) {
           mergedConfig.botScanningTimeframes = ['15m', '30m', '1h', '4h', '1d'];
