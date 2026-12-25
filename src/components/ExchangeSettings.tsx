@@ -117,6 +117,11 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
   const [countdownAllTfDuration, setCountdownAllTfDuration] = useState<'12h' | '24h' | 'CUSTOM'>(config.countdownAllTfDuration ?? '12h');
   const [countdownCustomHours, setCountdownCustomHours] = useState<number>(config.countdownCustomHours ?? 12);
 
+  // 2x Setup Re-Verification ("2 baar verify") State
+  const [doubleVerifyEnabled, setDoubleVerifyEnabled] = useState<boolean>(config.doubleVerifyEnabled ?? true);
+  const [doubleVerifyKeepIfInvalid, setDoubleVerifyKeepIfInvalid] = useState<boolean>(config.doubleVerifyKeepIfInvalid ?? false);
+  const [doubleVerifyIntervalMinutes, setDoubleVerifyIntervalMinutes] = useState<number>(config.doubleVerifyIntervalMinutes ?? 5);
+
   // Sync state when config prop updates
   React.useEffect(() => {
     setApiKey(config.apiKey || '');
@@ -157,6 +162,9 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
     setCountdownMode(config.countdownMode ?? 'OFF');
     setCountdownAllTfDuration(config.countdownAllTfDuration ?? '12h');
     setCountdownCustomHours(config.countdownCustomHours ?? 12);
+    setDoubleVerifyEnabled(config.doubleVerifyEnabled ?? true);
+    setDoubleVerifyKeepIfInvalid(config.doubleVerifyKeepIfInvalid ?? false);
+    setDoubleVerifyIntervalMinutes(config.doubleVerifyIntervalMinutes ?? 5);
     setAlertOnTpHit(config.alertOnTpHit ?? true);
     setAlertOnSlHit(config.alertOnSlHit ?? true);
     setAlertOnTriggerWarnings(config.alertOnTriggerWarnings ?? true);
@@ -204,6 +212,9 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
     config.countdownMode,
     config.countdownAllTfDuration,
     config.countdownCustomHours,
+    config.doubleVerifyEnabled,
+    config.doubleVerifyKeepIfInvalid,
+    config.doubleVerifyIntervalMinutes,
     config.alertOnTpHit,
     config.alertOnSlHit,
     config.alertOnTriggerWarnings,
@@ -227,6 +238,24 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
   const handleSelectSideChangeSlMode = async (mode: 'SL' | '10%' | '20%' | '30%' | '40%' | '50%') => {
     setSideChangeSlMode(mode);
     await onSaveConfig({ sideChangeSlMode: mode });
+  };
+
+  const handleToggleDoubleVerify = async () => {
+    const nextVal = !doubleVerifyEnabled;
+    setDoubleVerifyEnabled(nextVal);
+    await onSaveConfig({ doubleVerifyEnabled: nextVal });
+  };
+
+  const handleToggleDoubleVerifyKeepIfInvalid = async () => {
+    const nextVal = !doubleVerifyKeepIfInvalid;
+    setDoubleVerifyKeepIfInvalid(nextVal);
+    await onSaveConfig({ doubleVerifyKeepIfInvalid: nextVal });
+  };
+
+  const handleChangeDoubleVerifyInterval = async (mins: number) => {
+    const clean = Math.max(1, Math.min(60, Math.round(mins || 5)));
+    setDoubleVerifyIntervalMinutes(clean);
+    await onSaveConfig({ doubleVerifyIntervalMinutes: clean });
   };
 
   const handleToggleReadMode = async () => {
@@ -422,6 +451,9 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
         countdownMode,
         countdownAllTfDuration,
         countdownCustomHours: Number(countdownCustomHours || 12),
+        doubleVerifyEnabled,
+        doubleVerifyKeepIfInvalid,
+        doubleVerifyIntervalMinutes: Number(doubleVerifyIntervalMinutes || 5),
       };
       const result = await onSaveConfig(payload);
       if (result && result.success === false) {
@@ -991,6 +1023,125 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
                   Active for real Delta Exchange live trading: <strong>{exchangeScanningTimeframes.join(', ')}</strong>. If any exchange error occurs, orders automatically convert into Bot Orders with failure reasons logged.
                 </p>
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 2a. 2x Setup Re-Verification ("2 बा़र वेरिफ़ाई") Configuration */}
+      <div className="bg-[#101622] border border-cyan-500/40 rounded-xl p-5 shadow-lg space-y-4 font-mono text-xs">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-3 border-b border-zinc-800/80 gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-400">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base font-bold text-zinc-100">
+                  2x Setup Re-Verification (2 बार वेरिफ़ाई)
+                </h2>
+                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                  doubleVerifyEnabled
+                    ? 'bg-cyan-950 text-cyan-300 border border-cyan-600'
+                    : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+                }`}>
+                  {doubleVerifyEnabled ? 'VERIFY: ON' : 'VERIFY: OFF'}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Setup banne ke baad kuch minute me bot usi coin ko fresh live candles ke saath dobara scan karke verify karega ki market condition abhi bhi valid hai ya nahi.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleToggleDoubleVerify}
+            className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition border shadow-md shrink-0 ${
+              doubleVerifyEnabled
+                ? 'bg-cyan-500 text-black border-cyan-400 shadow-cyan-950/40'
+                : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border-zinc-700'
+            }`}
+          >
+            <div className={`w-3.5 h-3.5 rounded-full ${doubleVerifyEnabled ? 'bg-black' : 'bg-zinc-500'}`} />
+            <span>{doubleVerifyEnabled ? '2x Verify: ON' : '2x Verify: OFF'}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Toggle 2: Invalid hone par Reject kare ya Order Place hone de */}
+          <div className="p-4 bg-[#0a0e16] border border-zinc-800/80 rounded-lg space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-zinc-200">
+                2nd Scan Failed Rule (Reject vs Place Order)
+              </span>
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                doubleVerifyKeepIfInvalid
+                  ? 'bg-amber-950 text-amber-300 border border-amber-600'
+                  : 'bg-emerald-950 text-emerald-300 border border-emerald-600'
+              }`}>
+                {doubleVerifyKeepIfInvalid ? 'ON: KEEP & ORDER' : 'OFF: REJECT & RESCAN'}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              <strong>OFF (Safe):</strong> Dobara scan me setup invalid mile ya direction badal jaye to bot use <span className="text-rose-400">REJECT</span> karega aur coin ko shuru se fresh scan karke naya setup banayega.<br />
+              <strong>ON (Place Order):</strong> Dobara scan me invalid milne par bhi <span className="text-amber-300">reject nahi karega</span> — trigger aane par bot ke rules ke hisaab se order place hoga.
+            </p>
+            <button
+              type="button"
+              onClick={handleToggleDoubleVerifyKeepIfInvalid}
+              className={`w-full px-3 py-2 rounded-lg font-bold flex items-center justify-center gap-2 transition border ${
+                doubleVerifyKeepIfInvalid
+                  ? 'bg-amber-500 text-black border-amber-400'
+                  : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-zinc-700'
+              }`}
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>
+                {doubleVerifyKeepIfInvalid
+                  ? 'Invalid par Reject Mat Karo: ON (Place Order)'
+                  : 'Invalid par Reject & Fresh Re-Scan: OFF'}
+              </span>
+            </button>
+          </div>
+
+          {/* Re-verify interval + Expiry Summary */}
+          <div className="p-4 bg-[#0a0e16] border border-zinc-800/80 rounded-lg space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-cyan-400" />
+                Re-Verify Interval (Minutes)
+              </span>
+              <span className="text-[10px] text-cyan-400 font-bold">
+                Har {doubleVerifyIntervalMinutes} min me check
+              </span>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              {[2, 5, 10, 15, 30].map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => handleChangeDoubleVerifyInterval(m)}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition ${
+                    Number(doubleVerifyIntervalMinutes) === m
+                      ? 'bg-cyan-500 text-black border-cyan-400'
+                      : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-cyan-500/50'
+                  }`}
+                >
+                  {m}m
+                </button>
+              ))}
+              <input
+                type="number"
+                min={1}
+                max={60}
+                value={doubleVerifyIntervalMinutes}
+                onChange={(e) => handleChangeDoubleVerifyInterval(Number(e.target.value))}
+                className="w-20 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-100 text-[11px] focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div className="text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/80">
+              Setup Expiry: <strong className="text-zinc-200">15m=3h</strong> · <strong className="text-zinc-200">30m=6h</strong> · <strong className="text-zinc-200">1h=13h</strong> · <strong className="text-zinc-200">4h=50h</strong> (expire hone par coin fresh re-scan hota hai, aur waiting setup cap hata diya gaya hai).
             </div>
           </div>
         </div>

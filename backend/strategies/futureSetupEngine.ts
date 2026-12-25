@@ -187,7 +187,7 @@ export class FutureSetupEngine {
         minSlDistPct: 0.018,
         maxSlDistPct: 0.045,
         minNetEdgePct: 2.0,
-        expiryMs: 4 * 3600 * 1000,
+        expiryMs: 3 * 3600 * 1000,
         horizonLabel: '15m Quantitative Setup',
       },
       '30m': {
@@ -200,7 +200,7 @@ export class FutureSetupEngine {
         minSlDistPct: 0.022,
         maxSlDistPct: 0.055,
         minNetEdgePct: 2.5,
-        expiryMs: 8 * 3600 * 1000,
+        expiryMs: 6 * 3600 * 1000,
         horizonLabel: '30m Quantitative Expansion',
       },
       '1h': {
@@ -213,7 +213,7 @@ export class FutureSetupEngine {
         minSlDistPct: 0.028,
         maxSlDistPct: 0.070,
         minNetEdgePct: 3.5,
-        expiryMs: 24 * 3600 * 1000,
+        expiryMs: 13 * 3600 * 1000,
         horizonLabel: '1h Swing Setup',
       },
       '4h': {
@@ -226,7 +226,7 @@ export class FutureSetupEngine {
         minSlDistPct: 0.038,
         maxSlDistPct: 0.100,
         minNetEdgePct: 5.0,
-        expiryMs: 72 * 3600 * 1000,
+        expiryMs: 50 * 3600 * 1000,
         horizonLabel: '4h Institutional Wave',
       },
       '1d': {
@@ -252,7 +252,7 @@ export class FutureSetupEngine {
       minSlDistPct: 0.018,
       maxSlDistPct: 0.045,
       minNetEdgePct: 2.0,
-      expiryMs: 4 * 3600 * 1000,
+      expiryMs: 3 * 3600 * 1000,
       horizonLabel: '15m Quantitative Setup',
     };
 

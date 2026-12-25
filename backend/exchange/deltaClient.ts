@@ -236,11 +236,11 @@ export class DeltaExchangeClient {
       headers['signature'] = signature;
     }
 
-    try {
-      const controller = new AbortController();
-      const effectiveTimeout = Math.max(2000, timeoutMs);
-      const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
+    const controller = new AbortController();
+    const effectiveTimeout = Math.max(2000, timeoutMs);
+    const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
 
+    try {
       const response = await fetch(fullUrl, {
         method,
         headers,
@@ -248,7 +248,6 @@ export class DeltaExchangeClient {
         signal: controller.signal,
       });
 
-      clearTimeout(timeout);
       const latencyMs = Date.now() - startTime;
 
       const rawText = await response.text();
@@ -328,6 +327,8 @@ export class DeltaExchangeClient {
         message: cleanMsg,
         sanitizedDetails: `Network transport failure to ${this.sanitizeUrlForLogging(fullUrl)}`,
       };
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -509,7 +510,15 @@ export class DeltaExchangeClient {
       }
     | DeltaApiError
   > {
-    const res = await this.request<any[]>('GET', '/v2/positions/margined', undefined, undefined, true, 6500);
+    let res = await this.request<any[]>('GET', '/v2/positions/margined', undefined, undefined, true, 5000);
+    // Retry once immediately on transient timeout/5xx/network hiccup (never on 401/403/429)
+    if (
+      'isError' in res &&
+      (res.httpStatus === 408 || res.httpStatus === 500 || res.httpStatus === 502 || res.httpStatus === 503 || res.httpStatus === 504)
+    ) {
+      await new Promise((r) => setTimeout(r, 300));
+      res = await this.request<any[]>('GET', '/v2/positions/margined', undefined, undefined, true, 5000);
+    }
     if ('isError' in res) return res;
 
     const list = Array.isArray(res.data) ? res.data : [];
@@ -526,7 +535,7 @@ export class DeltaExchangeClient {
       }
     | DeltaApiError
   > {
-    const res = await this.request<any[]>('GET', '/v2/orders', { state }, undefined, true);
+    const res = await this.request<any[]>('GET', '/v2/orders', { state }, undefined, true, 5000);
     if ('isError' in res) return res;
 
     const list = Array.isArray(res.data) ? res.data : [];
@@ -595,7 +604,7 @@ export class DeltaExchangeClient {
     if (productId) {
       params.product_ids = String(productId);
     }
-    const res = await this.request<any[]>('GET', '/v2/fills', params, undefined, true);
+    const res = await this.request<any[]>('GET', '/v2/fills', params, undefined, true, 5000);
     if ('isError' in res) return res;
 
     const list = Array.isArray(res.data) ? res.data : [];

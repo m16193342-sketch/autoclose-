@@ -101,6 +101,10 @@ export function createApiRouter(worker: SmartBotWorker): Router {
         pcdMaxBearishRatioForShorts: clampNum(body.pcdMaxBearishRatioForShorts, existing.pcdMaxBearishRatioForShorts ?? 40, 0, 100),
         pcdConfluenceScoreBonus: clampNum(body.pcdConfluenceScoreBonus, existing.pcdConfluenceScoreBonus ?? 10, 0, 30),
         pcdMinOutlierGainPercent: clampNum(body.pcdMinOutlierGainPercent, existing.pcdMinOutlierGainPercent ?? 5.0, 0.5, 50),
+        // Sanitized 2x Setup Re-Verification Settings
+        doubleVerifyEnabled: body.doubleVerifyEnabled !== undefined ? Boolean(body.doubleVerifyEnabled) : (existing.doubleVerifyEnabled ?? true),
+        doubleVerifyKeepIfInvalid: body.doubleVerifyKeepIfInvalid !== undefined ? Boolean(body.doubleVerifyKeepIfInvalid) : (existing.doubleVerifyKeepIfInvalid ?? false),
+        doubleVerifyIntervalMinutes: Math.round(clampNum(body.doubleVerifyIntervalMinutes, existing.doubleVerifyIntervalMinutes ?? 5, 1, 60)),
         // Sanitized Risk & TP Progress fields (support legacy tpProgressRatio alias)
         tradingCapital: clampNum(body.tradingCapital, existing.tradingCapital ?? 10000, 10, 100000000),
         capitalLimit: clampNum(body.capitalLimit, existing.capitalLimit ?? 8000, 10, 100000000),

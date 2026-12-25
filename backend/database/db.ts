@@ -73,6 +73,10 @@ const DEFAULT_CONFIG: ExchangeConfig = {
   autoCloseLossPnlPercent: null,
   autoCloseLotMode: 'ALL',
   autoCloseLotSize: 1,
+  // 2x Setup Re-Verification Defaults
+  doubleVerifyEnabled: true,
+  doubleVerifyKeepIfInvalid: false,
+  doubleVerifyIntervalMinutes: 5,
 };
 
 export class BotDatabase {

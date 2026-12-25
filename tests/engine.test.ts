@@ -1934,4 +1934,255 @@ test('30. Rate-Limit Backoff Protection: HTTP 429 pauses background candle burst
   }
 });
 
+test('31. BABABUSD Auto Close Self-Heal & Lock Decoupling: Slow getOrders never stalls fast position sync and live retry recomputes fresh PnL to Auto Close immediately', async () => {
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-bababusd-autoclose-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      apiKey: 'live_key',
+      apiSecret: 'live_secret',
+      isConnected: true,
+      isReadMode: false,
+      autoTradeEnabled: true,
+      autoCloseOnExchangeEnabled: true,
+      autoCloseProfitPnlPercent: 50,
+      autoCloseLossPnlPercent: 40,
+      autoCloseLotMode: 'ALL',
+    });
+
+    db.saveTrade({
+      tradeId: 'TRD_BABABUSD_1',
+      setupId: 'SUP_BABABUSD_1',
+      coin: 'BABABUSD',
+      productId: 5511,
+      side: 'BUY',
+      entryPrice: 100,
+      actualFillPrice: 100,
+      currentPrice: 100,
+      quantity: 1,
+      leverage: 10,
+      margin: 10,
+      capitalUsed: 10,
+      sl: 90,
+      tp: 130,
+      unrealizedPnl: 0,
+      pnlPercent: 0,
+      status: 'OPEN',
+      executionType: 'EXCHANGE_LIVE',
+      isExchange: true,
+      entryTime: new Date().toISOString(),
+      timeframe: '1h',
+    } as any);
+
+    let posCalls = 0;
+    let releaseSlowOrders: (() => void) | null = null;
+    const slowOrdersPromise = new Promise<void>((resolve) => {
+      releaseSlowOrders = resolve;
+    });
+    const closedOrders: any[] = [];
+
+    const worker = new SmartBotWorker(db);
+    (worker as any).isRunning = true;
+    (worker as any).connectionState = 'CONNECTED';
+    (worker as any).lastAuthError = '';
+    (worker as any).products = [
+      { id: 5511, symbol: 'BABABUSD', tick_size: '0.01', contract_value: '1' },
+    ];
+    (worker as any).client = {
+      hasCredentials: () => true,
+      getRateLimitBackoffRemainingMs: () => 0,
+      getPositions: async () => {
+        posCalls++;
+        return {
+          positions: [
+            {
+              product_id: 5511,
+              product_symbol: 'BABABUSD',
+              size: '1',
+              entry_price: '100',
+              mark_price: '105.5',
+              margin: '10',
+              unrealized_pnl: '5.5', // +55% ROE (>= +50% target)
+            },
+          ],
+        };
+      },
+      getOrders: async () => {
+        await slowOrdersPromise;
+        return { orders: [] };
+      },
+      getFills: async () => ({ fills: [] }),
+      cancelAllOrdersForProduct: async () => ({ success: true }),
+      placeOrder: async (payload: any) => {
+        closedOrders.push(payload);
+        return { order: { id: 99001, average_fill_price: '105.5', paid_commission: '0.01' } };
+      },
+    };
+
+    // 1. Even while /v2/orders hangs, syncPositionsFast() MUST resolve fast and release its lock
+    await Promise.race([
+      worker.syncPositionsFast(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('syncPositionsFast blocked on slow getOrders!')), 1000)),
+    ]);
+    assert.equal(posCalls, 1);
+    assert.equal((worker as any).inFlightPositionSync, null, 'inFlightPositionSync MUST be released immediately');
+
+    // 2. Simulate stale timestamp (>15s old) while bot is running -> monitorActiveTrades MUST self-heal, recompute +55% PnL, and Auto Close!
+    (worker as any).lastPositionSyncTime = Date.now() - 20000;
+    (worker as any).lastAutoCloseRetrySyncAt = 0;
+    await (worker as any).monitorActiveTrades();
+
+    assert.equal(closedOrders.length, 1, 'Self-healed BABABUSD position hitting +55% ROE MUST Auto Close immediately');
+    assert.equal(db.getTrades().find((t) => t.tradeId === 'TRD_BABABUSD_1')?.status, 'CLOSED');
+    assert.ok(posCalls >= 2, `Expected at least 2 position sync calls (initial + self-heal retry), got ${posCalls}`);
+
+    releaseSlowOrders?.();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('32. Updated Expiry Windows (15m=3h, 30m=6h, 1h=13h, 4h=50h) & 2x Setup Re-Verification Reject vs Keep Toggle', async () => {
+  const { FutureSetupEngine } = await import('../backend/strategies/futureSetupEngine.js');
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  // 1. Verify exact expiryMs values across 15m, 30m, 1h, 4h
+  const engineSrc = fs.readFileSync(path.join(process.cwd(), 'backend/strategies/futureSetupEngine.ts'), 'utf8');
+  assert.match(engineSrc, /'15m':[\s\S]*?expiryMs:\s*3\s*\*\s*3600\s*\*\s*1000/);
+  assert.match(engineSrc, /'30m':[\s\S]*?expiryMs:\s*6\s*\*\s*3600\s*\*\s*1000/);
+  assert.match(engineSrc, /'1h':[\s\S]*?expiryMs:\s*13\s*\*\s*3600\s*\*\s*1000/);
+  assert.match(engineSrc, /'4h':[\s\S]*?expiryMs:\s*50\s*\*\s*3600\s*\*\s*1000/);
+
+  // Confirm waiting setup cap was removed from botWorker.ts
+  const workerSrc = fs.readFileSync(path.join(process.cwd(), 'backend/bot/botWorker.ts'), 'utf8');
+  assert.equal(workerSrc.includes('MAX_WAITING_SETUPS_PER_TF'), false, 'Waiting setup cap must be removed');
+
+  // 2. Test 2x Setup Re-Verification both OFF (Reject & Rescan) and ON (Keep & Order Normally)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-double-verify-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      doubleVerifyEnabled: true,
+      doubleVerifyKeepIfInvalid: false,
+      doubleVerifyIntervalMinutes: 1,
+      pcdEnabled: false,
+    });
+
+    const oldCreatedAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    db.saveSetup({
+      id: 'SUP_DV_REJECT',
+      coin: 'ETHUSD',
+      productId: 2,
+      timeframe: '1h',
+      direction: 'BUY/LONG',
+      entryPrice: 3000,
+      triggerPrice: 3000,
+      currentPrice: 2990,
+      sl: 2900,
+      tp1: 3150,
+      tp2: 3300,
+      riskReward: 3,
+      score: 92,
+      status: 'WATCHING',
+      reVerifyStatus: 'PENDING',
+      reVerifyCount: 0,
+      createdAt: oldCreatedAt,
+      setupExpiration: new Date(Date.now() + 10 * 3600 * 1000).toISOString(),
+    } as any);
+
+    // Flat chop candles -> 2nd evaluation returns null (invalid)
+    const nowSec = Math.floor(Date.now() / 1000);
+    const chopCandles = Array.from({ length: 60 }, (_, i) => ({
+      time: (nowSec - (60 - i) * 3600) * 1000,
+      open: 3000,
+      high: 3002,
+      low: 2998,
+      close: 3000 + (i % 2 === 0 ? 1 : -1),
+      volume: 100,
+    }));
+
+    const worker = new SmartBotWorker(db);
+    (worker as any).products = [
+      { id: 2, symbol: 'ETHUSD', tick_size: '0.5', contract_value: '0.01', trading_status: 'operational' },
+    ];
+    (worker as any).liveTickers.set('ETHUSD', {
+      symbol: 'ETHUSD',
+      product_id: 2,
+      close: 3000,
+      mark_price: '3000',
+      volume: 50000,
+      turnover: 5000000,
+    });
+    (worker as any).client = {
+      hasCredentials: () => false,
+      getRateLimitBackoffRemainingMs: () => 0,
+      getCandles: async () => ({ candles: chopCandles }),
+      getOrderbook: async () => ({ buy: [], sell: [] }),
+    };
+
+    // Pass 1: doubleVerifyKeepIfInvalid = false -> MUST reject & invalidate setup so coin re-scans fresh
+    const res1 = await worker.reVerifyPendingSetups();
+    assert.equal(res1.checked, 1);
+    assert.equal(res1.rejected, 1);
+    const afterReject = db.getSetups().find((s) => s.id === 'SUP_DV_REJECT');
+    assert.equal(afterReject?.status, 'INVALIDATED');
+    assert.equal(afterReject?.reVerifyStatus, 'INVALIDATED');
+
+    // Pass 2: doubleVerifyKeepIfInvalid = true -> MUST NOT reject, keep WATCHING as FAILED_KEPT
+    (worker as any).products.push({ id: 3, symbol: 'SOLUSD', tick_size: '0.01', contract_value: '1', trading_status: 'operational' });
+    (worker as any).liveTickers.set('SOLUSD', {
+      symbol: 'SOLUSD',
+      product_id: 3,
+      close: 150,
+      mark_price: '150',
+      volume: 50000,
+      turnover: 5000000,
+    });
+    db.updateConfig({ doubleVerifyKeepIfInvalid: true });
+    db.saveSetup({
+      id: 'SUP_DV_KEEP',
+      coin: 'SOLUSD',
+      productId: 3,
+      timeframe: '1h',
+      direction: 'BUY/LONG',
+      entryPrice: 150,
+      triggerPrice: 150,
+      currentPrice: 149,
+      sl: 145,
+      tp1: 158,
+      tp2: 166,
+      riskReward: 3.2,
+      score: 92,
+      status: 'WATCHING',
+      reVerifyStatus: 'PENDING',
+      reVerifyCount: 0,
+      createdAt: oldCreatedAt,
+      setupExpiration: new Date(Date.now() + 10 * 3600 * 1000).toISOString(),
+    } as any);
+
+    const res2 = await worker.reVerifyPendingSetups();
+    assert.equal(res2.checked, 1);
+    assert.equal(res2.kept, 1);
+    assert.equal(res2.rejected, 0);
+    const afterKeep = db.getSetups().find((s) => s.id === 'SUP_DV_KEEP');
+    assert.equal(afterKeep?.status, 'WATCHING', 'Keep toggle ON must NOT reject the setup');
+    assert.equal(afterKeep?.reVerifyStatus, 'FAILED_KEPT');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  assert.ok(FutureSetupEngine);
+});
+
+
+
 

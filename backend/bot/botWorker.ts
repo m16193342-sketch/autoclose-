@@ -37,6 +37,7 @@ export class SmartBotWorker {
   private loopIntervalTimer: NodeJS.Timeout | null = null;
   private fastPositionSyncTimer: NodeJS.Timeout | null = null;
   private inFlightPositionSync: Promise<void> | null = null;
+  private inFlightOrderReconcile: Promise<void> | null = null;
   private inFlightMonitorTrades: Promise<void> | null = null;
   private liveTickers: Map<string, DeltaTicker> = new Map();
   private products: DeltaProduct[] = [];
@@ -588,7 +589,7 @@ export class SmartBotWorker {
    * Independent high-frequency live position sync + Auto Close / TP / SL loop (every 2.5s).
    * Prevents heavy full-exchange candle scans from ever starving live Delta position sync beyond 15s.
    */
-  private scheduleFastPositionSync(delayMs = 2500): void {
+  private scheduleFastPositionSync(delayMs = 2000): void {
     if (!this.isRunning) return;
     if (this.fastPositionSyncTimer) {
       clearTimeout(this.fastPositionSyncTimer);
@@ -608,7 +609,7 @@ export class SmartBotWorker {
         console.warn('[SmartBotWorker] Fast position sync tick notice:', e);
       } finally {
         if (this.isRunning) {
-          this.scheduleFastPositionSync(2500);
+          this.scheduleFastPositionSync(2000);
         }
       }
     }, delayMs);
@@ -996,7 +997,7 @@ export class SmartBotWorker {
         const cacheKey = `${tick.symbol}_60`;
         const cached = this.candleCache.get(cacheKey);
         let candles = cached && Date.now() - cached.fetchedAt < this.CANDLE_CACHE_TTL_MS ? cached.candles : undefined;
-        if (!candles) {
+        if (!candles && (this.client.getRateLimitBackoffRemainingMs?.() || 0) <= 0) {
           try {
             const to = Math.floor(Date.now() / 1000);
             const from = to - 723600;
@@ -1203,12 +1204,13 @@ export class SmartBotWorker {
         continue;
       }
 
-      // Expire stale setups whose window elapsed without triggering
+      // Expire stale setups whose window elapsed without triggering & clear cache for fresh re-scan
       if (setup.setupExpiration && new Date().toISOString() > setup.setupExpiration) {
         setup.status = 'EXPIRED';
         setup.completedAt = new Date().toISOString();
-        setup.reason = 'Setup expiration window elapsed before price reached trigger level';
+        setup.reason = 'Setup expiration window elapsed before price reached trigger level — freeing coin for fresh re-scan';
         this.db.saveSetup(setup);
+        this.invalidateCandleCache(setup.coin);
         continue;
       }
 
@@ -1614,13 +1616,6 @@ export class SmartBotWorker {
 
         const coinsToEvaluate = [...cachedEvalList, ...fetchedEvalList];
         let freshOrderbookFetches = 0;
-        const MAX_WAITING_SETUPS_PER_TF = 10;
-        const MAX_ELITE_WAITING_SETUPS_PER_TF = 14;
-        let waitingCountOnTf = existingSetups.filter(
-          (s) =>
-            (s.timeframe || '15m') === tf &&
-            ['WATCHING', 'NEAR SETUP', 'TRIGGER APPROACHING'].includes(s.status)
-        ).length;
 
         for (const { prod, tick: ticker, candles, htfCandles } of coinsToEvaluate) {
           if (this.client.hasCredentials() && Date.now() - this.lastPositionSyncTime > 5000) {
@@ -1703,16 +1698,11 @@ export class SmartBotWorker {
           }
 
           if (newSetup) {
-            // Enforce per-timeframe waiting-setup cap so 30m/1h stay focused on ONLY top-tier setups
-            const isElite = (newSetup.score || 0) >= 94;
-            const capLimit = isElite ? MAX_ELITE_WAITING_SETUPS_PER_TF : MAX_WAITING_SETUPS_PER_TF;
-            if (waitingCountOnTf >= capLimit) {
-              continue;
-            }
             newSetup.triggerPrice = newSetup.entryPrice;
             newSetup.timeframe = tf;
+            newSetup.reVerifyCount = 0;
+            newSetup.reVerifyStatus = config.doubleVerifyEnabled ? 'PENDING' : undefined;
             activeCoins.add(newSetup.coin);
-            waitingCountOnTf++;
             this.db.saveSetup(newSetup);
             console.log(
               `[SmartBotWorker] 6-Engine Quant Setup Created for ${newSetup.coin} (${tf}, Strategy ${newSetup.strategy}, Score ${newSetup.score}/100): ${newSetup.direction} @ $${newSetup.entryPrice}, SL=$${newSetup.sl}, TP1=$${newSetup.tp1}, TP2=$${newSetup.tp2}`
@@ -1720,9 +1710,195 @@ export class SmartBotWorker {
           }
         }
       }
+
+      // 2nd-Pass Re-Verification: Freshly re-scan waiting setups when enabled in Exchange Settings
+      if (config.doubleVerifyEnabled && (this.client.getRateLimitBackoffRemainingMs?.() || 0) <= 0) {
+        await this.reVerifyPendingSetups();
+      }
     } finally {
       this.isScanningSetups = false;
     }
+  }
+
+  /**
+   * 2x Setup Re-Verification Engine ("2 baar verify")
+   * Re-fetches fresh live candles and re-runs the exact same 6-engine quant rules on waiting setups.
+   * - If still valid in the same direction -> marked VERIFIED (locked entry/SL/TP stay intact).
+   * - If market conditions changed:
+   *   - doubleVerifyKeepIfInvalid === false (OFF): Rejects (INVALIDATED) and clears candle cache so bot re-scans from scratch.
+   *   - doubleVerifyKeepIfInvalid === true  (ON):  Does NOT reject; marks FAILED_KEPT and lets order place normally on trigger.
+   */
+  public async reVerifyPendingSetups(): Promise<{ checked: number; verified: number; rejected: number; kept: number }> {
+    const stats = { checked: 0, verified: 0, rejected: 0, kept: 0 };
+    const config = this.db.getConfig();
+    if (!config.doubleVerifyEnabled) return stats;
+    if ((this.client.getRateLimitBackoffRemainingMs?.() || 0) > 0) return stats;
+
+    const intervalMs = Math.max(1, Math.min(60, Number(config.doubleVerifyIntervalMinutes ?? 5))) * 60000;
+    const nowMs = Date.now();
+    const dueSetups = this.db
+      .getSetups()
+      .filter((s) => {
+        if (!['WATCHING', 'NEAR SETUP', 'TRIGGER APPROACHING'].includes(s.status)) return false;
+        if (s.hasTriggeredOnce || s.triggeredAt) return false;
+        const refTs = Date.parse(s.lastReVerifiedAt || s.createdAt || '');
+        if (!Number.isFinite(refTs)) return false;
+        return nowMs - refTs >= intervalMs;
+      })
+      .sort((a, b) => Date.parse(a.lastReVerifiedAt || a.createdAt || '') - Date.parse(b.lastReVerifiedAt || b.createdAt || ''))
+      .slice(0, 5);
+
+    if (dueSetups.length === 0) return stats;
+
+    const historicalForensics = this.db.getForensics();
+    const dynamicFilter = this.riskManager.getDynamicQualityThresholds(this.db.getTrades(), config);
+    const macroContext = await this.getLiveMacroContext();
+    const htfSpecMap: Record<string, { resolution: string; lookbackSec: number; intervalMs: number; label: string }> = {
+      '15m': { resolution: '60', lookbackSec: 723600, intervalMs: 60 * 60000, label: '1h' },
+      '30m': { resolution: '240', lookbackSec: 2894400, intervalMs: 240 * 60000, label: '4h' },
+      '1h': { resolution: '240', lookbackSec: 2894400, intervalMs: 240 * 60000, label: '4h' },
+      '4h': { resolution: '1D', lookbackSec: 17366400, intervalMs: 86400000, label: '1d' },
+    };
+
+    for (const setup of dueSetups) {
+      if ((this.client.getRateLimitBackoffRemainingMs?.() || 0) > 0) break;
+      const tf = (setup.timeframe || '15m') as '15m' | '30m' | '1h' | '4h' | '1d';
+      const ticker = this.getTickerForCoin(setup.coin);
+      const prod = findMatchingProduct(setup.coin, setup.productId, this.products);
+      if (!ticker || !prod) continue;
+
+      let resolution = '15';
+      let lookbackSeconds = 180900;
+      let candleIntervalMs = 15 * 60000;
+      if (tf === '30m') {
+        resolution = '30';
+        lookbackSeconds = 361800;
+        candleIntervalMs = 30 * 60000;
+      } else if (tf === '1h') {
+        resolution = '60';
+        lookbackSeconds = 723600;
+        candleIntervalMs = 60 * 60000;
+      } else if (tf === '4h') {
+        resolution = '240';
+        lookbackSeconds = 2894400;
+        candleIntervalMs = 240 * 60000;
+      } else if (tf === '1d') {
+        resolution = '1D';
+        lookbackSeconds = 17366400;
+        candleIntervalMs = 86400000;
+      }
+
+      const to = Math.floor(Date.now() / 1000);
+      const candleRes = await this.client.getCandles(prod.symbol, resolution, to - lookbackSeconds, to).catch(() => null);
+      // Never falsely invalidate a setup on a network/API miss
+      if (!candleRes || !('candles' in candleRes) || !Array.isArray(candleRes.candles) || candleRes.candles.length < 30) {
+        continue;
+      }
+
+      const evalNow = Date.now();
+      const closedCandles = candleRes.candles.filter((c) => c.time + candleIntervalMs <= evalNow);
+      const freshCandles = closedCandles.length >= 30 ? closedCandles : candleRes.candles;
+      this.candleCache.set(`${prod.symbol}_${resolution}`, { candles: freshCandles, fetchedAt: evalNow });
+
+      let higherTimeframeTrend: 'UPTREND' | 'DOWNTREND' | 'SIDEWAYS' | undefined;
+      let higherTimeframeLabel: string | undefined;
+      const htfSpec = htfSpecMap[tf];
+      if (htfSpec) {
+        higherTimeframeLabel = htfSpec.label;
+        const htfRes = await this.client.getCandles(prod.symbol, htfSpec.resolution, to - htfSpec.lookbackSec, to).catch(() => null);
+        if (htfRes && 'candles' in htfRes && Array.isArray(htfRes.candles) && htfRes.candles.length >= 25) {
+          const closedHtf = htfRes.candles.filter((c) => c.time + htfSpec.intervalMs <= evalNow);
+          const htfCandles = closedHtf.length >= 25 ? closedHtf : htfRes.candles;
+          this.candleCache.set(`${prod.symbol}_${htfSpec.resolution}`, { candles: htfCandles, fetchedAt: evalNow });
+          higherTimeframeTrend = computeAllIndicators(htfCandles).structure.trendType;
+        }
+      }
+
+      const btcCached = this.candleCache.get(`BTCUSD_${resolution}`);
+      const btcCloses = btcCached?.candles?.map((c) => c.close);
+      const newsIntel = this.newsResearch.getNewsIntelligenceForCoin(prod.symbol);
+      const liveOb = await this.fetchOrderbookCached(prod.symbol);
+      const oiChangePct = this.getTrackedOiDeltaPct(prod.symbol, ticker.open_interest);
+      const minConfluenceRequired = Math.max(90, dynamicFilter.requiredConfluenceScore);
+
+      const reCheck = this.setupEngine.evaluateInstrument(
+        prod,
+        ticker,
+        freshCandles,
+        historicalForensics,
+        Math.max(config.minRiskReward || 2.5, dynamicFilter.forcedMinRiskReward),
+        newsIntel.articles,
+        Math.max(config.minNetEdgePercent || 1.5, dynamicFilter.dynamicMinNetEdgePercent),
+        minConfluenceRequired,
+        tf,
+        this.pcdEngine,
+        config,
+        {
+          btcTrend: macroContext.btcTrend,
+          ethTrend: macroContext.ethTrend,
+          btcChange24h: macroContext.btcChange24h,
+          ethChange24h: macroContext.ethChange24h,
+          higherTimeframeTrend,
+          higherTimeframeLabel,
+          isDataFresh: this.pcdEngine.isDataFresh(120000),
+          newsSentiment: newsIntel.sentiment,
+          newsScore: newsIntel.sentimentScore,
+          newsSummary: newsIntel.catalystSummary,
+          btcCloses,
+          orderbook: liveOb,
+          oiChangePct,
+        }
+      );
+
+      stats.checked++;
+      const verifyTs = new Date().toISOString();
+      const nextCount = (setup.reVerifyCount || 0) + 1;
+
+      if (reCheck && reCheck.direction === setup.direction) {
+        setup.reVerifyStatus = 'VERIFIED';
+        setup.reVerifyCount = nextCount;
+        setup.lastReVerifiedAt = verifyTs;
+        setup.reVerifyReason = `2x Verified (${reCheck.score}/100): Market conditions still confirm ${setup.direction}`;
+        this.db.saveSetup(setup);
+        stats.verified++;
+      } else {
+        const mismatchReason = !reCheck
+          ? 'Market conditions changed — setup no longer passes all bot quant rules on 2nd scan'
+          : `Signal direction flipped (${setup.direction} -> ${reCheck.direction}) on 2nd scan`;
+
+        if (config.doubleVerifyKeepIfInvalid) {
+          setup.reVerifyStatus = 'FAILED_KEPT';
+          setup.reVerifyCount = nextCount;
+          setup.lastReVerifiedAt = verifyTs;
+          setup.reVerifyReason = `2x Verify mismatch (KEPT per setting): ${mismatchReason}`;
+          this.db.saveSetup(setup);
+          stats.kept++;
+          this.db.logCommand(
+            `2X VERIFY KEPT: ${setup.coin} (${tf})`,
+            `${mismatchReason}. Kept active & will place order normally on trigger (Toggle ON).`,
+            'SUCCESS'
+          );
+        } else {
+          setup.status = 'INVALIDATED';
+          setup.completedAt = verifyTs;
+          setup.reVerifyStatus = 'INVALIDATED';
+          setup.reVerifyCount = nextCount;
+          setup.lastReVerifiedAt = verifyTs;
+          setup.reVerifyReason = `2x Verify rejected: ${mismatchReason}`;
+          setup.reason = `2x Verify Failed: ${mismatchReason} — re-scanning coin from scratch`;
+          this.db.saveSetup(setup);
+          this.invalidateCandleCache(setup.coin);
+          stats.rejected++;
+          this.db.logCommand(
+            `2X VERIFY REJECTED & RESCANNING: ${setup.coin} (${tf})`,
+            `${mismatchReason}. Setup invalidated & coin freed for fresh scan.`,
+            'ERROR'
+          );
+        }
+      }
+    }
+
+    return stats;
   }
 
   /**
@@ -2217,6 +2393,7 @@ export class SmartBotWorker {
       return this.inFlightPositionSync;
     }
 
+    let positionsUpdated = false;
     this.inFlightPositionSync = (async () => {
       try {
         if (this.products.length === 0) {
@@ -2250,12 +2427,12 @@ export class SmartBotWorker {
           this.consecutivePositionSyncFailures = 0;
           this.lastPositionSyncSuccess = true;
           this.lastPositionSyncTime = Date.now();
+          positionsUpdated = true;
           if (this.connectionState !== 'CONNECTED' || this.lastAuthError) {
             this.connectionState = 'CONNECTED';
             this.lastAuthError = '';
             this.db.updateConfig({ isConnected: true, authError: undefined });
           }
-          await this.syncExchangePositionsWithLiveOrders();
         } else {
           this.consecutivePositionSyncFailures++;
           const errStatus = (posRes as any)?.httpStatus;
@@ -2282,7 +2459,17 @@ export class SmartBotWorker {
       }
     })();
 
-    return this.inFlightPositionSync;
+    await this.inFlightPositionSync;
+
+    // Run slow order/fills reconciliation OUTSIDE the fast position lock so /v2/orders or /v2/fills
+    // timeouts NEVER delay /v2/positions/margined beyond the 15s Auto Close freshness guard.
+    if (positionsUpdated && !this.inFlightOrderReconcile && (this.client.getRateLimitBackoffRemainingMs?.() || 0) <= 0) {
+      this.inFlightOrderReconcile = this.syncExchangePositionsWithLiveOrders()
+        .catch(() => {})
+        .finally(() => {
+          this.inFlightOrderReconcile = null;
+        });
+    }
   }
 
   /**
@@ -2612,6 +2799,10 @@ export class SmartBotWorker {
     let openExchangeOrders: any[] | null = null;
     const getOpenExchangeOrders = async () => {
       if (openExchangeOrders !== null) return openExchangeOrders;
+      if ((this.client.getRateLimitBackoffRemainingMs?.() || 0) > 0) {
+        openExchangeOrders = [];
+        return openExchangeOrders;
+      }
       try {
         const res = await this.client.getOrders('open');
         openExchangeOrders = 'orders' in res && Array.isArray(res.orders) ? res.orders : [];
@@ -2794,7 +2985,11 @@ export class SmartBotWorker {
 
         // Query Delta Exchange fills for authoritative exit price & paid commission
         let feeAdd = 0;
-        if (trade.productId && typeof (this.client as any).getFills === 'function') {
+        if (
+          trade.productId &&
+          typeof (this.client as any).getFills === 'function' &&
+          (this.client.getRateLimitBackoffRemainingMs?.() || 0) <= 0
+        ) {
           try {
             const fillsRes = await this.client.getFills(trade.productId, 10);
             if ('fills' in fillsRes && fillsRes.fills.length > 0) {
@@ -3239,7 +3434,7 @@ export class SmartBotWorker {
             hasValidCreds &&
             !isPosSyncFresh &&
             this.isRunning &&
-            Date.now() - this.lastAutoCloseRetrySyncAt > 5000
+            Date.now() - this.lastAutoCloseRetrySyncAt > 2500
           ) {
             this.lastAutoCloseRetrySyncAt = Date.now();
             await this.syncPositionsFast().catch(() => {});
@@ -3249,6 +3444,25 @@ export class SmartBotWorker {
               this.lastPositionSyncTime > 0 &&
               Date.now() - this.lastPositionSyncTime <= 15000;
             hasVerifiedLivePosition = Boolean(exchangePos) && Number(exchangePos.size || 0) !== 0;
+
+            // Recompute live Exchange PnL immediately from refreshed position before evaluating Auto Close
+            if (isPosSyncFresh && hasVerifiedLivePosition && exchangePos) {
+              const refreshedCalc = SmartBotWorker.calculateExchangePnl(
+                exchangePos,
+                trade.leverage || 10,
+                liveMarkPrice,
+                contractValue,
+                prod
+              );
+              trade.unrealizedPnl = refreshedCalc.unrealizedPnl;
+              trade.pnlPercent = refreshedCalc.pnlPercent;
+              if (refreshedCalc.margin > 0) {
+                trade.margin = refreshedCalc.margin;
+                trade.capitalUsed = refreshedCalc.margin;
+              }
+              if (refreshedCalc.markPrice > 0) trade.currentPrice = refreshedCalc.markPrice;
+              if (refreshedCalc.size !== 0) trade.quantity = Math.abs(refreshedCalc.size);
+            }
           }
 
           if (!hasValidCreds || !isPosSyncFresh || !hasVerifiedLivePosition) {
@@ -4661,6 +4875,9 @@ export class SmartBotWorker {
     const cached = this.orderbookCache.get(symbol);
     if (cached && Date.now() - cached.fetchedAt < 45000) {
       return cached.snapshot;
+    }
+    if ((this.client.getRateLimitBackoffRemainingMs?.() || 0) > 0) {
+      return null;
     }
     try {
       const res = await this.client.getOrderbook(symbol);

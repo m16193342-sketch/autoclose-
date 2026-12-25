@@ -83,6 +83,10 @@ export interface ExchangeConfig {
   autoCloseLossPnlPercent?: number | null; // Configurable loss PnL % threshold (20%, 50%, 80%, 100%, or custom; null = OFF)
   autoCloseLotMode?: 'ALL' | 'CUSTOM'; // 'ALL' = close entire position, 'CUSTOM' = close specific lot size
   autoCloseLotSize?: number; // Specific lot quantity to close (1, 2, 3, 5, 10, 50, 100, 500, etc.)
+  // 2x Setup Re-Verification Settings ("2 baar verify")
+  doubleVerifyEnabled?: boolean; // Master toggle: Re-scan & verify waiting setups again against live market
+  doubleVerifyKeepIfInvalid?: boolean; // When 2nd check fails: false = Reject & re-scan coin from scratch, true = Do NOT reject, keep & place order normally
+  doubleVerifyIntervalMinutes?: number; // Minutes after creation before 2nd fresh verification runs
 }
 
 export interface CoinCountdownRecord {
@@ -460,6 +464,11 @@ export interface FutureSetup {
   isCountdownActive?: boolean;
   countdownRemainingFormatted?: string;
   quantProof?: QuantAuditProof;
+  // 2x Setup Re-Verification Metadata
+  reVerifyStatus?: 'PENDING' | 'VERIFIED' | 'INVALIDATED' | 'FAILED_KEPT';
+  reVerifyCount?: number;
+  lastReVerifiedAt?: string;
+  reVerifyReason?: string;
 }
 
 export interface TradeRecord {
